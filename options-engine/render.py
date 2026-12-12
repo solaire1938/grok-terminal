@@ -1,0 +1,122 @@
+"""Renders setups.json into the HTML section injected into the Grok Bot Terminal page."""
+import html as H
+
+def f1(x, d=1): return "—" if x is None else f"{x:.{d}f}"
+def money(x): return "—" if x is None else (f"+${x:,.0f}" if x >= 0 else f"−${abs(x):,.0f}")
+def pct(x): return "—" if x is None else (f"+{x:.2f}%" if x >= 0 else f"−{abs(x):.2f}%")
+def side_badge(s): return '<span class="os-bull">CALLS ▲</span>' if s == "bull" else '<span class="os-bear">PUTS ▼</span>'
+
+def stat_cells(s, warn_n=30):
+    if not s or s.get("n", 0) == 0: return '<td colspan="7" class="os-mut">no trades</td>'
+    w = ' <span class="os-warn" title="Small sample">⚠ small n</span>' if s["n"] < warn_n else ""
+    return (f'<td>{s["n"]}{w}</td><td>{f1(s["win"],0)}%</td><td>{pct(s["avg_win"])} / {pct(s["avg_loss"])}</td>'
+            f'<td>{pct(s["exp_pct"])} <span class="os-mut">({s["exp_R"]:+.2f}R)</span></td><td>{s["mdd_R"]:.1f}R</td>'
+            f'<td>{f1(s["opt_win"],0)}%</td><td>{money(s["opt_exp"])} <span class="os-mut">(DD {money(-s["opt_mdd"])})</span></td>')
+
+CSS = """
+<style>
+.os-wrap{border:1px solid #2a2c33;border-radius:12px;background:#121318;padding:16px 16px 6px;margin:0 0 26px;}
+.os-wrap h2{font-size:20px;margin:0 0 4px;font-weight:700;}
+.os-sub{color:#a3a7b3;font-size:13.5px;line-height:1.5;margin:0 0 12px;}
+.os-tbl{width:100%;border-collapse:collapse;font-size:13px;margin:6px 0 14px;font-variant-numeric:tabular-nums;}
+.os-tbl th{color:#a3a7b3;text-align:left;font-weight:600;padding:7px 8px;border-bottom:1px solid #2a2c33;white-space:nowrap;}
+.os-tbl td{padding:7px 8px;border-bottom:1px solid #1f2128;vertical-align:top;}
+.os-scroll{overflow-x:auto;}
+.os-bull{color:#2fd38a;font-weight:700;white-space:nowrap}.os-bear{color:#ff5c6c;font-weight:700;white-space:nowrap}
+.os-mut{color:#80859a}.os-warn{color:#ffb020;font-size:11.5px;white-space:nowrap}
+.os-grade{display:inline-block;padding:1px 7px;border-radius:6px;font-weight:700;font-size:12px}
+.os-ap{background:#12351f;color:#2fd38a;border:1px solid #2fd38a55}.os-b{background:#33280f;color:#ffb020;border:1px solid #ffb02055}
+.os-wrap details{margin:4px 0 12px}.os-wrap summary{cursor:pointer;color:#3de0ff;font-size:14px;font-weight:600;margin:0 0 6px}
+.os-ex{font-size:13.5px;line-height:1.55;color:#cfd6ea;background:#141a2a;border:1px solid #2b3a66;border-radius:10px;padding:12px 14px;margin:0 0 14px}
+.os-ex li{margin:3px 0}
+.os-none{background:#1a1b21;border:1px dashed #3a3d47;border-radius:10px;padding:12px 14px;font-size:14px;color:#cfd2da;margin:4px 0 14px}
+</style>
+"""
+
+def render(d):
+    o = []
+    o.append(CSS)
+    o.append('<section class="os-wrap" id="aplus-options">')
+    o.append('<h2>⭐ A+ Options Setups</h2>')
+    o.append(f'<p class="os-sub">Signals from the close of <b>{d["asof"]}</b> for entry on <b>{d["next_session"]}</b>. '
+             f'Sized to about ${d["budget"]:,.0f} per trade. Built {H.escape(d["generated_et"])}. '
+             'Only flagged when trend, VWAP/level, volume, momentum and the SPY trend all agree. <b>Not financial advice.</b></p>')
+    live = d["live"]
+    if live:
+        o.append('<div class="os-scroll"><table class="os-tbl"><thead><tr><th>#</th><th>Grade</th><th>Ticker</th><th>Side</th><th>Setup</th>'
+                 '<th>Option idea (estimate)</th><th>Qty / cost</th><th>Entry · stop · target (premium)</th>'
+                 '<th>Underlying stop / target</th><th>Out-of-sample stats</th></tr></thead><tbody>')
+        for i, l in enumerate(live, 1):
+            op = l.get("option", {}); s = l["oos"]
+            g = '<span class="os-grade os-ap">A+</span>' if l["validated"] else '<span class="os-grade os-b" title="Setup type was not profitable out-of-sample or had too few trades">B — stats weak</span>'
+            if op.get("error"):
+                oc = f'<td colspan="3" class="os-mut">{H.escape(op["error"])}</td>'; uc = "<td>—</td>"
+            else:
+                q = "" if op["quoted"] else ' <span class="os-warn">last-trade price, no live quote</span>'
+                ob = ' <span class="os-warn">1 contract is over $1k</span>' if op["over_budget"] else ""
+                oc = (f'<td><b>{l["ticker"]} {op["strike"]:g}{op["type"]}</b> exp {op["expiry"]} ({op["dte"]}d)<br>'
+                      f'<span class="os-mut">Δ {op["delta"]:.2f} · IV {op["iv"]}% · bid/ask {op["bid"]:.2f}/{op["ask"]:.2f} · OI {op["oi"]:,}</span>{q}</td>'
+                      f'<td>{op["qty"]} × ${op["mid"]*100:,.0f}<br><b>≈ ${op["cost"]:,}</b>{ob}</td>'
+                      f'<td>limit ≈ ${op["mid"]:.2f}<br><span class="os-bear">stop ≈ ${op["stop_prem"]:.2f}</span> · <span class="os-bull">target ≈ ${op["tgt_prem"]:.2f}</span></td>')
+                uc = f'<td>{op["stop_u"]:,.2f} / {op["tgt_u"]:,.2f}<br><span class="os-mut">time stop {d["hold_days"]} trading days</span></td>'
+            st = (f'{s["n"]} trades · {s["win"]:.0f}% win · {pct(s["exp_pct"])}/trade<br><span class="os-mut">modeled option {money(s["opt_exp"])} per $1k</span>'
+                  + (' <span class="os-warn">⚠ small n</span>' if s["n"] < 30 else "")) if s.get("n") else '<span class="os-mut">no out-of-sample trades</span>'
+            o.append(f'<tr><td>{i}</td><td>{g}</td><td><b>{l["ticker"]}</b><br><span class="os-mut">${l["close"]:,.2f} · RVOL {l["rvol"]:.1f} · RSI {l["rsi"]:.0f}</span></td>'
+                     f'<td>{side_badge(l["side"])}</td><td>{H.escape(l["name"])}</td>{oc}{uc}<td>{st}</td></tr>')
+        o.append('</tbody></table></div>')
+    else:
+        o.append('<div class="os-none"><b>No A+ options setups today.</b> None of the tickers lined up on every condition at the last close. '
+                 'Sitting out is a valid trade: these rules only fire when everything agrees.</div>')
+    if d["watch"]:
+        items = ", ".join(f'{w["ticker"]} {"calls" if w["side"]=="bull" else "puts"} (missing {"/".join(w["missing"])})' for w in d["watch"][:12])
+        o.append(f'<p class="os-sub"><b>Close, but not A+ (4 of 5 pillars):</b> {H.escape(items)}. Watch only; not a signal.</p>')
+
+    o.append('<details><summary>Backtested stats by setup type (tap to open)</summary>')
+    o.append(f'<p class="os-sub">Daily setups: {d["tickers"]} tickers, data from {d["daily_start"]} to {d["asof"]}. '
+             f'<b>In-sample</b> = before {d["oos_start"]} (used to pick the exit). <b>Out-of-sample</b> = {d["oos_start"]} onward (never used for tuning). '
+             'Intraday setups use the last ~60 trading days of 5-minute bars (first 60% in-sample, last 40% out-of-sample). '
+             'Win rate and % are on the <b>underlying stock move</b>. "Modeled option" re-prices an at-the-money option with Black-Scholes at '
+             'entry and exit (historical volatility as IV, 2.5% slippage each way) per $1,000; it is an estimate, not real option fills.</p>')
+    o.append('<div class="os-scroll"><table class="os-tbl"><thead><tr><th>Setup</th><th>Side</th><th>Exit rule</th><th>Sample</th><th>Trades</th><th>Win %</th>'
+             '<th>Avg win / avg loss</th><th>Expectancy / trade</th><th>Max DD</th><th>Opt. win %</th><th>Modeled option $/trade per $1k</th><th>Grade</th></tr></thead><tbody>')
+    for r in d["results"]:
+        c = r["chosen"]
+        ex = f'target {c["target_atr"]:g}×ATR, stop {c["stop_atr"]:g}×ATR, {r["hold"]}'
+        if r["kind"] == "intraday": ex = f'target {c["target_atr"]*0.3:.2f}×ATR, stop {c["stop_atr"]*0.3:.2f}×ATR, {r["hold"]}'
+        g = '<span class="os-grade os-ap">validated</span>' if r["validated"] else '<span class="os-grade os-b">not validated</span>'
+        for lab, key in (("In-sample", "is"), ("Out-of-sample", "oos")):
+            first = key == "is"
+            o.append('<tr>' + (f'<td rowspan="2"><b>{H.escape(r["name"])}</b></td><td rowspan="2">{side_badge(r["side"])}</td><td rowspan="2" class="os-mut">{ex}</td>' if first else "")
+                     + f'<td>{lab}</td>{stat_cells(c[key])}' + (f'<td rowspan="2">{g}</td>' if first else "") + '</tr>')
+    o.append('</tbody></table></div></details>')
+
+    o.append('<details><summary>The win-rate trade-off (why we don\'t chase 95%)</summary>')
+    o.append('<p class="os-sub">Same entries, different exits, all trades pooled (in-sample + out-of-sample). Closer targets and wider stops raise the win rate but shrink wins and grow losses. The exit used above was picked on <b>in-sample expectancy</b>, not win rate.</p>')
+    o.append('<div class="os-scroll"><table class="os-tbl"><thead><tr><th>Setup</th><th>Side</th><th>Target / stop (ATR)</th><th>Trades</th><th>Win %</th><th>Avg win / avg loss</th><th>Expectancy</th></tr></thead><tbody>')
+    for r in d["results"]:
+        for gr in r["grid"]:
+            a, b = gr["is"], gr["oos"]; n = a.get("n", 0) + b.get("n", 0)
+            if n == 0: continue
+            def comb(k):
+                return (a.get(k, 0)*a.get("n", 0) + b.get(k, 0)*b.get("n", 0))/n
+            wa = a.get("win", 0)/100*a.get("n", 0); wb = b.get("win", 0)/100*b.get("n", 0); wins = wa+wb; losses = n-wins
+            aw = (a.get("avg_win", 0)*wa + b.get("avg_win", 0)*wb)/wins if wins else 0
+            al = (a.get("avg_loss", 0)*(a.get("n", 0)-wa) + b.get("avg_loss", 0)*(b.get("n", 0)-wb))/losses if losses else 0
+            mult = 0.3 if r["kind"] == "intraday" else 1
+            mark = " ◀ used" if (gr["target_atr"], gr["stop_atr"]) == (r["chosen"]["target_atr"], r["chosen"]["stop_atr"]) else ""
+            o.append(f'<tr><td>{H.escape(r["name"])}</td><td>{side_badge(r["side"])}</td><td>{gr["target_atr"]*mult:g} / {gr["stop_atr"]*mult:g}<span class="os-bull">{mark}</span></td>'
+                     f'<td>{n}</td><td>{wins/n*100:.0f}%</td><td>{pct(aw)} / {pct(al)}</td><td>{pct(comb("exp_pct"))}</td></tr>')
+    o.append('</tbody></table></div></details>')
+
+    o.append('<details><summary>Setup rules</summary><ul class="os-ex">' + "".join(
+        f'<li><b>{H.escape(r["name"])}</b> (calls): {H.escape(r["rule"])}</li>' for r in d["results"] if r["side"] == "bull")
+        + '<li><b>Puts</b>: the mirror image of each rule (EMA 8&lt;21&lt;50 and falling, below VWAP, weak RSI, SPY below its 50-day EMA).</li></ul></details>')
+
+    o.append('<div class="os-ex"><b>Honest stats, read this first.</b><ul>'
+             '<li>No chart wins 95% of the time. A high win rate usually means tiny wins and big losses; <b>expectancy</b> (average result per trade) is the number that matters.</li>'
+             '<li>Results are on the stock\'s move with a set target, stop and time stop. Option results are a <b>Black-Scholes estimate</b>, not real historical fills. Spreads, IV crush and fills will differ.</li>'
+             '<li>Out-of-sample rows are the honest test. Anything with fewer than 30 trades (⚠) can be luck.</li>'
+             '<li>Option strikes, prices, stops and targets are estimates from the free Yahoo option chain at build time; check the live quote before entering. Intraday ORB + VWAP setups only show stats here; they trigger after 10:00 AM ET on the live chart.</li>'
+             '<li>Past results don\'t predict future ones. <b>Not financial advice.</b></li></ul></div>')
+    o.append('</section>')
+    return "\n".join(o)

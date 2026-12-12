@@ -1,0 +1,72 @@
+import * as esbuild from "esbuild";
+import fs from "fs";
+import { execFileSync } from "child_process";
+// A+ Options Setups: regenerate setups + backtest, then inject the section (falls back to the last good section).
+const OS_DIR = "/workspace/grok-terminal-export/_work/options-setups";
+let setupsHtml = "";
+try {
+  if (!fs.existsSync(OS_DIR + "/pyvenv/bin/python")) {
+    execFileSync("python3", ["-m", "venv", OS_DIR + "/pyvenv"], { stdio: "inherit" });
+    execFileSync(OS_DIR + "/pyvenv/bin/pip", ["install", "-q", "yfinance", "pandas", "numpy"], { stdio: "inherit", timeout: 600000 });
+  }
+  execFileSync(OS_DIR + "/pyvenv/bin/python", [OS_DIR + "/setups.py"], { cwd: OS_DIR, stdio: "inherit", timeout: 600000 });
+} catch (e) { console.error("options setups refresh failed, using last good section:", e.message); }
+try {
+  setupsHtml = '<div style="max-width:1600px;margin:0 auto;padding:20px 20px 0;box-sizing:border-box">' + fs.readFileSync(OS_DIR + "/section.html", "utf8") + "</div>";
+} catch (e) { console.error("no options section available"); }
+const r = await esbuild.build({
+  entryPoints: ["main.tsx"], bundle: true, minify: true, format: "iife",
+  jsx: "automatic", define: { "process.env.NODE_ENV": '"production"' },
+  target: ["es2019"], write: false, legalComments: "none",
+});
+const js = r.outputFiles[0].text;
+const css = `
+html,body{margin:0;padding:0;background:#0e0f12;color:#e6e7ea;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;}
+.snap{background:#ffd84a;color:#1a1300;font-weight:700;text-align:center;padding:9px 14px;font-size:14px;letter-spacing:.3px;border-bottom:2px solid #b8961f;}
+.gb-page{max-width:1600px;margin:0 auto;padding:24px 20px 40px;box-sizing:border-box;}
+.gb-title{font-size:26px;line-height:1.25;margin:0 0 8px;font-weight:700;}
+.gb-summary{color:#a3a7b3;font-size:15px;line-height:1.5;margin:0 0 20px;}
+.gb-section{margin:0 0 28px;}
+.gb-heading{font-size:19px;margin:0 0 12px;font-weight:650;}
+.gb-props{margin:0;display:grid;grid-template-columns:minmax(120px,200px) 1fr;gap:0;border-top:1px solid #2a2c33;}
+.gb-prop{display:contents;}
+.gb-prop dt{padding:10px 12px 10px 0;color:#a3a7b3;font-size:14px;border-bottom:1px solid #2a2c33;}
+.gb-prop dd{margin:0;padding:10px 0;font-size:14px;line-height:1.5;border-bottom:1px solid #2a2c33;}
+.gb-callout{display:flex;gap:12px;align-items:flex-start;background:#141a2a;border:1px solid #2b3a66;border-radius:10px;padding:14px 16px;font-size:14px;line-height:1.5;color:#cfd6ea;}
+.gb-callout strong{color:#e6ecff;}
+.gb-callout-icon{flex:0 0 auto;width:18px;height:18px;border-radius:9px;border:1.5px solid #7fa2ff;color:#7fa2ff;font:italic 700 12px/17px Georgia,serif;text-align:center;margin-top:1px;}
+button:focus-visible,input:focus-visible{outline:2px solid #3de0ff;outline-offset:1px;}
+@media (max-width:640px){.gb-props{grid-template-columns:1fr;}.gb-prop dt{border-bottom:none;padding-bottom:0;}}
+`;
+const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0e0f12">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Grok Bot Terminal">
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("./sw.js").catch(function () {});
+  });
+}
+</script>
+<title>Grok Bot Terminal — snapshot as of Thu Dec 10, 2026</title>
+<style>${css}</style>
+</head>
+<body>
+<div class="snap">Snapshot as of Thu Dec 10, 2026 — refreshed each weekday morning</div>
+${setupsHtml}<div id="root"></div>
+<script>${js.replace(/<\/script/gi, "<\\/script")}</script>
+</body>
+</html>
+`;
+fs.writeFileSync("../grok-bot-terminal.html", html);
+console.log("js bytes", js.length, "html bytes", html.length);
