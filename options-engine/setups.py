@@ -245,7 +245,8 @@ def intraday_trades(t, df5, dfd):
                 hrs = (t_exit-after.index[0]).total_seconds()/3600
                 iv = max(pr.hv20*1.15, 0.15)
                 oret = opt_model_ret(e, exit_px, side=="bull", INTRA_DTE_MODEL, hrs/24, iv)
-                tr.append({"date": str(dy), "pct": mv/e*100, "atr": mv/pr.atr, "R": mv/(ks*a), "opt": oret, "side": side})
+                tr.append({"date": str(dy), "pct": mv/e*100, "atr": mv/pr.atr, "R": mv/(ks*a), "opt": oret, "side": side,
+                           "e": float(e), "x": float(exit_px), "risk": float(ks*a)})
         out[(kt, ks)] = tr
     return out
 
@@ -340,6 +341,7 @@ def main():
 
     # intraday
     intra_ok = True
+    intra = None
     try:
         intra = load_intraday()
         allv = {}
@@ -395,11 +397,18 @@ def main():
         l["option"] = suggest_option(l["ticker"], l["side"], l["close"], l["atr"], l["target_atr"], l["stop_atr"], ns)
     live.sort(key=lambda l: (not l["validated"], -(l["oos"].get("opt_exp", -999)), -l["rvol"]))
 
+    # A+ STOCK (long shares) setups - same data, signals and split
+    stocks = None
+    try:
+        import stocks as STK
+        stocks = STK.run(daily, feats, sigs, oos_start, asof, intra)
+    except Exception as e:
+        print("stock setups skipped:", e, file=sys.stderr)
     out = {"generated_et": now_et().strftime("%a %b %-d, %Y %-I:%M %p ET"), "asof": asof.strftime("%a %b %-d, %Y"),
            "next_session": ns.strftime("%a %b %-d, %Y"), "oos_start": oos_start.strftime("%b %-d, %Y"),
            "daily_start": min(df.index[0] for df in daily.values()).strftime("%b %-d, %Y"),
            "tickers": len(daily), "intraday_ok": intra_ok, "results": results, "live": live, "watch": watch,
-           "variants": VARIANTS, "hold_days": HOLD_DAYS, "budget": BUDGET}
+           "variants": VARIANTS, "hold_days": HOLD_DAYS, "budget": BUDGET, "stocks": stocks}
     with open(os.path.join(HERE, "setups.json"), "w") as fh: json.dump(out, fh, indent=1, default=str)
     from render import render
     html = render(out)

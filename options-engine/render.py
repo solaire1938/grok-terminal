@@ -33,6 +33,70 @@ CSS = """
 </style>
 """
 
+def usd(x): return "—" if x is None else (f"+${x:,.0f}" if x >= 0 else f"−${abs(x):,.0f}")
+
+def stock_cells(s):
+    if not s or s.get("n", 0) == 0: return '<td colspan="6" class="os-mut">no trades</td>'
+    w = ' <span class="os-warn" title="Small sample">⚠ small n</span>' if s["n"] < 30 else ""
+    pf = "—" if s.get("pf") is None else f'{s["pf"]:.2f}'
+    return (f'<td>{s["n"]}{w}</td><td>{f1(s["win"],0)}%</td><td>{pct(s["avg_win"])} / {pct(s["avg_loss"])}</td>'
+            f'<td>{pct(s["exp_pct"])} <span class="os-mut">({s["exp_R"]:+.2f}R)</span></td>'
+            f'<td>{usd(s["usd_exp"])} <span class="os-mut">(total {usd(s["usd_total"])}, DD {usd(-s["usd_mdd"])})</span></td><td>{pf}</td>')
+
+def render_stocks(d, k):
+    o = ['<div id="aplus-stocks" style="border-top:1px solid #2a2c33;margin-top:8px;padding-top:14px">']
+    o.append('<h2>📈 A+ Stock Setups (long shares only)</h2>')
+    if not k:
+        o.append('<div class="os-none">Stock setups could not be computed in this build.</div></div>'); return "\n".join(o)
+    res = k["results"]; passed = [r for r in res if r["validated"]]; failed = [r for r in res if not r["validated"]]
+    o.append(f'<p class="os-sub">Same tickers, signals, data and in-sample / out-of-sample split as the options above, but traded as <b>long shares</b> '
+             f'(Robinhood can\'t short). Costs: $0 commission, {k["slip"]*100:.2f}% slippage on entry and on exit. Entry at the next open. '
+             f'Sizing: shares = floor(${k["risk"]:,.0f} ÷ (entry − stop)), capped by ${k["bp"]:,.2f} buying power, so a stop-out loses about ${k["risk"]:,.0f} at most '
+             '(a gap through the stop can lose more). A type passes only if in-sample <b>and</b> out-of-sample expectancy after costs are positive '
+             f'with at least {k["min_oos"]} out-of-sample trades. <b>Not financial advice.</b></p>')
+    live = [l for l in k["live"] if l["validated"]]
+    if not passed:
+        o.append('<div class="os-none"><b>No stock setup passed the backtest.</b> Every long-share setup type lost money out-of-sample after costs, '
+                 'so none is offered as A+. No stock trades for Monday. Failed types are listed below (hidden by default) for honesty.</div>')
+    elif live:
+        o.append('<div class="os-scroll"><table class="os-tbl"><thead><tr><th>Ticker</th><th>Setup</th><th>Entry (est.)</th><th>Stop</th><th>Target</th>'
+                 '<th>Shares</th><th>Cost</th><th>Profit at target</th><th>Loss at stop</th><th>Out-of-sample</th></tr></thead><tbody>')
+        for l in live:
+            s = l["oos"]
+            o.append(f'<tr><td><b>{l["ticker"]}</b></td><td>{H.escape(l["name"])}<br><span class="os-mut">time stop {l["hold"]}</span></td>'
+                     f'<td>${l["entry"]:,.2f}</td><td class="os-bear">${l["stop"]:,.2f}</td><td class="os-bull">${l["target"]:,.2f}</td>'
+                     f'<td>{l["shares"]}</td><td>${l["cost"]:,.0f}</td><td class="os-bull">{usd(l["profit"])}</td><td class="os-bear">{usd(-l["loss"])}</td>'
+                     f'<td>{s["n"]} trades · {s["win"]:.0f}% win · {usd(s["usd_exp"])}/trade</td></tr>')
+        o.append('</tbody></table></div>')
+    else:
+        o.append('<div class="os-none"><b>No A+ stock setups today.</b> A setup type passed the backtest, but none fired at the last close.</div>')
+    def table(rows):
+        t = ['<div class="os-scroll"><table class="os-tbl"><thead><tr><th>Setup</th><th>Exit rule</th><th>Sample</th><th>Trades</th><th>Win %</th>'
+             '<th>Avg win / avg loss</th><th>Expectancy after costs</th><th>$ per trade at $200 risk</th><th>Profit factor</th><th>Grade</th></tr></thead><tbody>']
+        for r in rows:
+            c = r["chosen"]
+            ex = f'target {c["target_atr"]:.2g}×ATR, stop {c["stop_atr"]:.2g}×ATR, {r["hold"]}'
+            g = '<span class="os-grade os-ap">passed</span>' if r["validated"] else '<span class="os-grade os-b">failed backtest</span>'
+            for lab, key in (("In-sample", "is"), ("Out-of-sample", "oos")):
+                first = key == "is"
+                t.append('<tr>' + (f'<td rowspan="2"><b>{H.escape(r["name"])}</b></td><td rowspan="2" class="os-mut">{ex}</td>' if first else "")
+                         + f'<td>{lab}</td>{stock_cells(c[key])}' + (f'<td rowspan="2">{g}</td>' if first else "") + '</tr>')
+        t.append('</tbody></table></div>'); return "".join(t)
+    if passed:
+        o.append('<p class="os-sub"><b>Passing stock setup types</b></p>' + table(passed))
+    if failed:
+        intra = next((r for r in res if r["kind"] == "intraday"), None)
+        note = (f' Intraday (last ~60 days of 5-minute bars) had long trades from {intra["span"][0]} to {intra["span"][1]} (in-sample before {intra["cut"]}).' if intra and intra.get("span") else
+                ' Intraday 5-minute data was unavailable in this build, so only daily setups were tested.')
+        o.append(f'<details><summary>Failed stock setup types ({len(failed)}) — hidden by default</summary>'
+                 f'<p class="os-sub">Daily exit rule picked on in-sample expectancy from {len(k["holds"])*5} target/stop/hold combinations; out-of-sample never used for tuning.{note}</p>'
+                 + table(failed) + '</details>')
+    gl = k["goal"]
+    o.append(f'<p class="os-sub"><b>$1,000 goal vs the $200 cap:</b> with a 1 ATR stop and a 2 ATR target, $200 of risk makes about $400 at target; '
+             f'reaching ${gl:,.0f} needs a target 5× the stop distance, which these setups don\'t hit often enough to be profitable. The cap wins.</p>')
+    o.append('</div>')
+    return "\n".join(o)
+
 def render(d):
     o = []
     o.append(CSS)
@@ -118,5 +182,6 @@ def render(d):
              '<li>Out-of-sample rows are the honest test. Anything with fewer than 30 trades (⚠) can be luck.</li>'
              '<li>Option strikes, prices, stops and targets are estimates from the free Yahoo option chain at build time; check the live quote before entering. Intraday ORB + VWAP setups only show stats here; they trigger after 10:00 AM ET on the live chart.</li>'
              '<li>Past results don\'t predict future ones. <b>Not financial advice.</b></li></ul></div>')
+    o.append(render_stocks(d, d.get("stocks")))
     o.append('</section>')
     return "\n".join(o)

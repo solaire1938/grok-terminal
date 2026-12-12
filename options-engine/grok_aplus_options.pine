@@ -1,0 +1,475 @@
+//@version=6
+indicator("Grok A+ Options Setups", shorttitle = "Grok A+ Options", overlay = true, max_labels_count = 500, max_lines_count = 500)
+
+// =====================================================================================
+// Grok A+ Options Setups - TradingView port of the Grok Terminal "A+ Options Setups" engine
+// (setups.py: daily_features / daily_conditions / sim_daily).
+//
+// Signals are evaluated on COMPLETED daily bars, like the engine (it drops an unfinished
+// session). A signal on daily bar i means: enter at the OPEN of daily bar i+1. The stop and
+// target are measured from that entry open, using ATR(14) of the signal bar i.
+// A trade exits at the stop, the target, or the CLOSE of daily bar i+5, i.e. the 5th daily
+// bar counting the entry bar.
+//
+// Only "Pullback reclaim PUTS" passed the out-of-sample test. The other daily setups stay
+// hidden unless "Show failed setup types" is on, and they are labeled "failed backtest".
+// The intraday ORB + VWAP setups use 5-minute logic and are not part of this indicator.
+// Not financial advice.
+// =====================================================================================
+
+// ---------- inputs ----------
+G_SIG = "Signal rules (engine defaults)"
+emaFastLen = input.int(8, "EMA fast", minval = 1, group = G_SIG)
+emaMidLen  = input.int(21, "EMA mid", minval = 1, group = G_SIG)
+emaSlowLen = input.int(50, "EMA slow", minval = 1, group = G_SIG)
+slopeBars  = input.int(5, "EMA slow slope lookback (bars)", minval = 1, group = G_SIG)
+atrLen     = input.int(14, "ATR length", minval = 1, group = G_SIG)
+rsiLen     = input.int(14, "RSI length", minval = 1, group = G_SIG)
+macdFast   = input.int(12, "MACD fast", minval = 1, group = G_SIG)
+macdSlow   = input.int(26, "MACD slow", minval = 1, group = G_SIG)
+macdSig    = input.int(9, "MACD signal", minval = 1, group = G_SIG)
+vwapLen    = input.int(20, "Rolling VWAP length (daily bars)", minval = 1, group = G_SIG)
+rvolLen    = input.int(20, "Relative volume length (prior bars)", minval = 1, group = G_SIG)
+brkLen     = input.int(20, "Breakout high/low length (prior bars)", minval = 1, group = G_SIG)
+tagBars    = input.int(3, "Pullback: bars to look back for the 21 EMA tag", minval = 1, group = G_SIG)
+tagTolUp   = input.float(1.01, "Pullback calls: low <= 21 EMA x", step = 0.001, group = G_SIG)
+tagTolDn   = input.float(0.99, "Pullback puts: high >= 21 EMA x", step = 0.001, group = G_SIG)
+pbRsiBull  = input.float(48, "Pullback calls: RSI >=", group = G_SIG)
+pbRsiBear  = input.float(52, "Pullback puts: RSI <=", group = G_SIG)
+pbRvolMin  = input.float(1.0, "Pullback: relative volume >=", step = 0.05, group = G_SIG)
+minBars    = input.int(60, "Ignore signals in the first N daily bars (engine warmup)", minval = 0, group = G_SIG)
+mktSym     = input.symbol("AMEX:SPY", "Market filter symbol (close vs its 50 EMA)", group = G_SIG)
+
+G_EXIT = "Exits (ATR multiples chosen by the engine on in-sample data)"
+holdBars    = input.int(5, "Time stop (daily bars, counting the entry bar)", minval = 1, group = G_EXIT)
+pbBearTgt   = input.float(1.5, "Pullback PUTS (A+): target ATR x", step = 0.25, group = G_EXIT)
+pbBearStp   = input.float(1.0, "Pullback PUTS (A+): stop ATR x", step = 0.25, group = G_EXIT)
+pbBullTgt   = input.float(3.0, "Pullback calls (failed): target ATR x", step = 0.25, group = G_EXIT)
+pbBullStp   = input.float(1.0, "Pullback calls (failed): stop ATR x", step = 0.25, group = G_EXIT)
+brkBullTgt  = input.float(0.75, "Breakout calls (failed): target ATR x", step = 0.25, group = G_EXIT)
+brkBullStp  = input.float(1.5, "Breakout calls (failed): stop ATR x", step = 0.25, group = G_EXIT)
+brkBearTgt  = input.float(1.5, "Breakout puts (failed): target ATR x", step = 0.25, group = G_EXIT)
+brkBearStp  = input.float(1.0, "Breakout puts (failed): stop ATR x", step = 0.25, group = G_EXIT)
+contBullTgt = input.float(0.75, "Trend continuation calls (failed): target ATR x", step = 0.25, group = G_EXIT)
+contBullStp = input.float(1.5, "Trend continuation calls (failed): stop ATR x", step = 0.25, group = G_EXIT)
+contBearTgt = input.float(1.5, "Trend continuation puts (failed): target ATR x", step = 0.25, group = G_EXIT)
+contBearStp = input.float(1.0, "Trend continuation puts (failed): stop ATR x", step = 0.25, group = G_EXIT)
+
+G_SHOW = "Display"
+showFailed  = input.bool(false, "Show failed setup types (failed backtest)", group = G_SHOW)
+skipOverlap = input.bool(false, "Hide signals while an earlier trade of the same setup is open (as in the backtest)", group = G_SHOW)
+showLevels  = input.bool(true, "Draw entry / stop / target lines", group = G_SHOW)
+showExitTag = input.bool(true, "Mark how each trade ended (target / stop / time)", group = G_SHOW)
+showEMAs    = input.bool(false, "Plot daily EMA 8 / 21 / 50", group = G_SHOW)
+showTable   = input.bool(true, "Show backtest stats table", group = G_SHOW)
+tablePosIn  = input.string("Bottom right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left", "Middle right"], group = G_SHOW)
+
+// ---------- engine-matched moving averages ----------
+// pandas ewm(adjust=False) seeds from the FIRST value; ta.ema / ta.rma seed from an SMA.
+// These recursive versions use the pandas seeding so values match the engine.
+emaAdj(float src, simple int len) =>
+    float alpha = 2.0 / (len + 1.0)
+    var float s = na
+    s := na(src) ? s : na(s) ? src : alpha * src + (1.0 - alpha) * s
+    s
+
+rmaAdj(float src, simple int len) =>
+    float alpha = 1.0 / len
+    var float s = na
+    s := na(src) ? s : na(s) ? src : alpha * src + (1.0 - alpha) * s
+    s
+
+// ---------- market filter (SPY daily close vs its 50 EMA), computed in SPY's daily context ----------
+// Returns SPY close and its EMA on the daily bar oD bars back (0 = this daily bar, 1 = previous).
+// The [1] history reference is applied to each series here, not to the returned tuple.
+mktCalc(int oD) =>
+    float mClose = close
+    float mEma = emaAdj(close, emaSlowLen)
+    [mClose[oD], mEma[oD]]
+
+// ---------- daily features + setup conditions (runs in the chart symbol's daily context) ----------
+// oD = offset: 0 = this daily bar, 1 = the previous daily bar.
+// Returns the setup conditions WITHOUT the SPY market filter; the filter is applied outside.
+dailyCalc(int oD) =>
+    float c   = close[oD]
+    float o   = open[oD]
+    float h   = high[oD]
+    float l   = low[oD]
+    float e8  = emaAdj(close, emaFastLen)
+    float e21 = emaAdj(close, emaMidLen)
+    float e50 = emaAdj(close, emaSlowLen)
+    float pc  = close[1]
+    float tr  = na(pc) ? high - low : math.max(high - low, math.abs(high - pc), math.abs(low - pc))
+    float atrS = rmaAdj(tr, atrLen)
+    float chg = ta.change(close)
+    float up  = na(chg) ? na : math.max(chg, 0.0)
+    float dn  = na(chg) ? na : math.max(-chg, 0.0)
+    float au  = rmaAdj(up, rsiLen)
+    float ad  = rmaAdj(dn, rsiLen)
+    float rsiS = ad == 0 ? na : 100.0 - 100.0 / (1.0 + au / ad)
+    float macdLine = emaAdj(close, macdFast) - emaAdj(close, macdSlow)
+    float mhS = macdLine - emaAdj(macdLine, macdSig)
+    float vwS = math.sum(hlc3 * volume, vwapLen) / math.sum(volume, vwapLen)
+    float rvS = volume / math.sum(volume, rvolLen)[1] * rvolLen
+    float hiS = ta.highest(high, brkLen)[1]
+    float loS = ta.lowest(low, brkLen)[1]
+    float llS = ta.lowest(low, tagBars)
+    float hhS = ta.highest(high, tagBars)
+
+    float atrV = atrS[oD]
+    float rsiV = rsiS[oD]
+    float rsiP = rsiS[oD + 1]
+    float mh   = mhS[oD]
+    float mhP  = mhS[oD + 1]
+    float e8o  = e8[oD]
+    float e21o = e21[oD]
+    float e50o = e50[oD]
+    float e50s = e50[oD + slopeBars]
+    float vwap20 = vwS[oD]
+    float rvol = rvS[oD]
+    float hi20 = hiS[oD]
+    float lo20 = loS[oD]
+    float ph   = high[oD + 1]
+    float pl   = low[oD + 1]
+    float llTag = llS[oD]
+    float hhTag = hhS[oD]
+
+    bool upStack = e8o > e21o and e21o > e50o and e50o > e50s
+    bool dnStack = e8o < e21o and e21o < e50o and e50o < e50s
+    bool mhUp = mh > mhP
+    bool mhDn = mh < mhP
+
+    bool brkBull  = upStack and c > hi20 and rvol >= 1.5 and rsiV >= 55 and rsiV <= 78 and mh > 0 and c > vwap20
+    bool brkBear  = dnStack and c < lo20 and rvol >= 1.5 and rsiV >= 22 and rsiV <= 45 and mh < 0 and c < vwap20
+    bool contBull = upStack and c > e21o and c > ph and c > vwap20 and rvol >= 1.2 and rsiV >= 52 and rsiV <= 70 and mh > 0 and mhUp and not brkBull
+    bool contBear = dnStack and c < e21o and c < pl and c < vwap20 and rvol >= 1.2 and rsiV >= 30 and rsiV <= 48 and mh < 0 and mhDn and not brkBear
+    bool tagUp = llTag <= e21o * tagTolUp
+    bool tagDn = hhTag >= e21o * tagTolDn
+    bool pbBull = upStack and tagUp and c > e8o and c > o and rsiV >= pbRsiBull and rsiV > rsiP and rvol >= pbRvolMin and c > vwap20 and mhUp
+    bool pbBear = dnStack and tagDn and c < e8o and c < o and rsiV <= pbRsiBear and rsiV < rsiP and rvol >= pbRvolMin and c < vwap20 and mhDn
+
+    [o, h, l, c, atrV, e8o, e21o, e50o, pbBear, pbBull, brkBull, brkBear, contBull, contBear, time[oD], time_close[oD]]
+
+// ---------- choose the daily values for this chart ----------
+bool isDaily    = timeframe.isdaily and timeframe.multiplier == 1
+bool isIntraday = timeframe.isintraday
+bool usePrev    = isIntraday   // lower TF: the last completed daily bar is the previous one
+
+[mC0, mE0] = request.security(mktSym, "D", mktCalc(0))
+[mC1, mE1] = request.security(mktSym, "D", mktCalc(1), lookahead = barmerge.lookahead_on)
+float mC = usePrev ? mC1 : mC0
+float mE = usePrev ? mE1 : mE0
+
+[lO, lH, lL, lC, lA, lE8, lE21, lE50, lPBBe, lPBBu, lBrBu, lBrBe, lCoBu, lCoBe, lT, lTC] = dailyCalc(0)
+[pO, pH, pL, pC, pA, pE8, pE21, pE50, pPBBe, pPBBu, pBrBu, pBrBe, pCoBu, pCoBe, pT, pTC] = request.security(syminfo.tickerid, "D", dailyCalc(1), lookahead = barmerge.lookahead_on)
+[curT, curTC] = request.security(syminfo.tickerid, "D", [time, time_close], lookahead = barmerge.lookahead_on)
+
+float dO   = usePrev ? pO : lO
+float dH   = usePrev ? pH : lH
+float dL   = usePrev ? pL : lL
+float dC   = usePrev ? pC : lC
+float dATR = usePrev ? pA : lA
+float dE8  = usePrev ? pE8 : lE8
+float dE21 = usePrev ? pE21 : lE21
+float dE50 = usePrev ? pE50 : lE50
+int   dT   = usePrev ? pT : lT
+int   dTC  = usePrev ? pTC : lTC
+bool  sPBBe = (usePrev ? pPBBe : lPBBe) == true
+bool  sPBBu = (usePrev ? pPBBu : lPBBu) == true
+bool  sBrBu = (usePrev ? pBrBu : lBrBu) == true
+bool  sBrBe = (usePrev ? pBrBe : lBrBe) == true
+bool  sCoBu = (usePrev ? pCoBu : lCoBu) == true
+bool  sCoBe = (usePrev ? pCoBe : lCoBe) == true
+
+// SPY market filter: every bull setup needs SPY above its 50 EMA, every bear setup below it
+bool mktUp = mC > mE
+bool mktDn = mC < mE
+sPBBe := sPBBe and mktDn
+sPBBu := sPBBu and mktUp
+sBrBu := sBrBu and mktUp
+sBrBe := sBrBe and mktDn
+sCoBu := sCoBu and mktUp
+sCoBe := sCoBe and mktDn
+
+bool newDay = ta.change(curT) != 0
+// chart bar where the current daily bar started / where the previous daily bar started
+var int curDayStartX = 0
+int prevDayStartX = curDayStartX
+if newDay or barstate.isfirst
+    prevDayStartX := curDayStartX
+    curDayStartX := bar_index
+
+// a completed daily bar is evaluated on this chart bar
+bool dEvent = isDaily ? barstate.isconfirmed : isIntraday ? newDay : false
+
+// ---------- trade state ----------
+// type: 0 PB puts (A+), 1 PB calls, 2 BRK calls, 3 BRK puts, 4 CONT calls, 5 CONT puts
+var array<int>   pType = array.new<int>()
+var array<float> pendATR    = array.new<float>()
+var array<line>  pLE   = array.new<line>()
+var array<line>  pLS   = array.new<line>()
+var array<line>  pLT   = array.new<line>()
+
+var array<int>   tType = array.new<int>()
+var array<int>   tDir  = array.new<int>()
+var array<float> tS    = array.new<float>()
+var array<float> tT    = array.new<float>()
+var array<int>   tBars = array.new<int>()
+var array<int>   tX0   = array.new<int>()
+var array<line>  tLE   = array.new<line>()
+var array<line>  tLS   = array.new<line>()
+var array<line>  tLT   = array.new<line>()
+
+var array<bool>  busy  = array.new<bool>(6, false)
+var int dCount = 0   // completed daily bars evaluated so far
+
+dirOf(int k) =>
+    (k == 1 or k == 2 or k == 4) ? 1 : -1
+
+tgtMult(int k) =>
+    switch k
+        0 => pbBearTgt
+        1 => pbBullTgt
+        2 => brkBullTgt
+        3 => brkBearTgt
+        4 => contBullTgt
+        => contBearTgt
+
+stpMult(int k) =>
+    switch k
+        0 => pbBearStp
+        1 => pbBullStp
+        2 => brkBullStp
+        3 => brkBearStp
+        4 => contBullStp
+        => contBearStp
+
+typeName(int k) =>
+    switch k
+        0 => "Pullback reclaim puts (A+)"
+        1 => "Pullback reclaim calls (failed backtest)"
+        2 => "Breakout calls (failed backtest)"
+        3 => "Breakout puts (failed backtest)"
+        4 => "Trend continuation calls (failed backtest)"
+        => "Trend continuation puts (failed backtest)"
+
+fmt(float x) =>
+    str.tostring(x, format.mintick)
+
+entryColor(int k) =>
+    k == 0 ? color.new(#e5e7eb, 0) : color.new(color.gray, 20)
+stopColor(int k) =>
+    k == 0 ? color.new(#ef4444, 0) : color.new(#ef4444, 50)
+tgtColor(int k) =>
+    k == 0 ? color.new(#22c55e, 0) : color.new(#22c55e, 50)
+
+// signal label on the signal bar + provisional levels measured from the signal close
+registerSignal(int k, int xSig, float cSig, float aSig, float hSig, float lSig) =>
+    int dir = dirOf(k)
+    bool bull = dir == 1
+    string txt = k == 0 ? "A+ PUT" : bull ? "CALL\nfailed backtest" : "PUT\nfailed backtest"
+    color lc = k == 0 ? color.new(#b91c1c, 0) : color.new(color.gray, 30)
+    string tip = typeName(k) + "\nSignal close " + fmt(cSig) + "   ATR(14) " + fmt(aSig) + "\nEntry = next daily open. Levels are drawn from the signal close until that open prints," + " then re-anchored to the entry open (as in the backtest)."
+    label.new(xSig, bull ? lSig : hSig, txt, xloc = xloc.bar_index, yloc = yloc.price, color = lc, style = bull ? label.style_label_up : label.style_label_down, textcolor = color.white, size = k == 0 ? size.normal : size.small, tooltip = tip)
+    line le = na
+    line ls = na
+    line lt = na
+    if showLevels
+        float stp = cSig - dir * stpMult(k) * aSig
+        float tgt = cSig + dir * tgtMult(k) * aSig
+        le := line.new(xSig, cSig, bar_index, cSig, color = entryColor(k), style = line.style_dotted)
+        ls := line.new(xSig, stp, bar_index, stp, color = stopColor(k), width = k == 0 ? 2 : 1)
+        lt := line.new(xSig, tgt, bar_index, tgt, color = tgtColor(k), width = k == 0 ? 2 : 1)
+    array.push(pType, k)
+    array.push(pendATR, aSig)
+    array.push(pLE, le)
+    array.push(pLS, ls)
+    array.push(pLT, lt)
+
+// pending signals enter at the open of the next daily bar; lines re-anchor to that open
+openPending(float oEntry, int x0, int xRight) =>
+    int n = array.size(pType)
+    if n > 0
+        for j = 0 to n - 1
+            int k = array.get(pType, j)
+            int dir = dirOf(k)
+            float a = array.get(pendATR, j)
+            float stp = oEntry - dir * stpMult(k) * a
+            float tgt = oEntry + dir * tgtMult(k) * a
+            line le = array.get(pLE, j)
+            line ls = array.get(pLS, j)
+            line lt = array.get(pLT, j)
+            if not na(le)
+                line.set_xy1(le, x0, oEntry)
+                line.set_xy2(le, math.max(xRight, x0), oEntry)
+                line.set_xy1(ls, x0, stp)
+                line.set_xy2(ls, math.max(xRight, x0), stp)
+                line.set_xy1(lt, x0, tgt)
+                line.set_xy2(lt, math.max(xRight, x0), tgt)
+            array.push(tType, k)
+            array.push(tDir, dir)
+            array.push(tS, stp)
+            array.push(tT, tgt)
+            array.push(tBars, 0)
+            array.push(tX0, x0)
+            array.push(tLE, le)
+            array.push(tLS, ls)
+            array.push(tLT, lt)
+        array.clear(pType)
+        array.clear(pendATR)
+        array.clear(pLE)
+        array.clear(pLS)
+        array.clear(pLT)
+
+removeTrade(int idx) =>
+    array.remove(tType, idx)
+    array.remove(tDir, idx)
+    array.remove(tS, idx)
+    array.remove(tT, idx)
+    array.remove(tBars, idx)
+    array.remove(tX0, idx)
+    array.remove(tLE, idx)
+    array.remove(tLS, idx)
+    array.remove(tLT, idx)
+
+// one completed daily bar vs every open trade, using the engine's sim_daily exit rules
+checkExits(float o, float h, float l, float c, int xRight) =>
+    int n = array.size(tType)
+    if n > 0
+        for ii = 0 to n - 1
+            int idx = n - 1 - ii
+            int dir = array.get(tDir, idx)
+            float stp = array.get(tS, idx)
+            float tgt = array.get(tT, idx)
+            int nb = array.get(tBars, idx) + 1
+            array.set(tBars, idx, nb)
+            string how = ""
+            if nb > 1   // gap through a level at the open (not on the entry bar)
+                if dir * (o - stp) <= 0
+                    how := "stop (gap)"
+                else if dir * (o - tgt) >= 0
+                    how := "target (gap)"
+            if how == ""
+                bool hitS = dir == 1 ? l <= stp : h >= stp
+                bool hitT = dir == 1 ? h >= tgt : l <= tgt
+                if hitS
+                    how := "stop"     // stop and target in the same bar -> assume stop
+                else if hitT
+                    how := "target"
+            if how == "" and nb >= holdBars
+                how := "time"
+            line le = array.get(tLE, idx)
+            int xr = math.max(xRight, array.get(tX0, idx))
+            if not na(le)
+                line.set_x2(le, xr)
+                line.set_x2(array.get(tLS, idx), xr)
+                line.set_x2(array.get(tLT, idx), xr)
+            if how != ""
+                int k = array.get(tType, idx)
+                if showExitTag and showLevels
+                    float y = str.startswith(how, "stop") ? stp : str.startswith(how, "target") ? tgt : c
+                    label.new(xr, y, how, xloc = xloc.bar_index, yloc = yloc.price, color = color.new(color.black, 100), style = label.style_label_left, textcolor = k == 0 ? color.silver : color.gray, size = size.tiny, tooltip = typeName(k) + " exit: " + how)
+                removeTrade(idx)
+
+refreshBusy() =>
+    for k = 0 to 5
+        bool b = false
+        int nt = array.size(tType)
+        if nt > 0
+            for j = 0 to nt - 1
+                if array.get(tType, j) == k
+                    b := true
+        int np = array.size(pType)
+        if np > 0
+            for j = 0 to np - 1
+                if array.get(pType, j) == k
+                    b := true
+        array.set(busy, k, b)
+
+// ---------- main: process each completed daily bar ----------
+bool aPlusPut  = false
+bool failedPut = false
+bool failedCall = false
+
+if dEvent and not na(dC)
+    dCount += 1
+    int sigX   = usePrev ? prevDayStartX : bar_index          // first chart bar of the signal day
+    int dayEnd = usePrev ? bar_index - 1 : bar_index          // last chart bar of the signal day
+
+    // 1) signals from the prior daily bar enter at this daily bar's open
+    openPending(dO, sigX, dayEnd)
+    // 2) exits on this completed daily bar
+    checkExits(dO, dH, dL, dC, dayEnd)
+    refreshBusy()
+
+    // 3) signals on this completed daily bar (engine skips bar index < 60 and needs ATR > 0)
+    bool warm = (dCount - 1) >= minBars and not na(dATR) and dATR > 0
+    if warm
+        array<bool> flags = array.from(sPBBe, sPBBu, sBrBu, sBrBe, sCoBu, sCoBe)
+        for k = 0 to 5
+            bool on = array.get(flags, k) and (k == 0 or showFailed)
+            if skipOverlap and array.get(busy, k)
+                on := false
+            if on
+                registerSignal(k, sigX, dC, dATR, dH, dL)
+                if k == 0
+                    aPlusPut := true
+                else if dirOf(k) == 1
+                    failedCall := true
+                else
+                    failedPut := true
+
+    // 4) lower timeframes: the next daily bar opens on this chart bar, so enter now
+    if usePrev and array.size(pType) > 0
+        openPending(open, bar_index, bar_index)
+    refreshBusy()
+
+// daily chart: keep the latest trade / pending lines extended through the developing bar
+if isDaily and barstate.islast
+    int nt = array.size(tLE)
+    if nt > 0
+        for j = 0 to nt - 1
+            if not na(array.get(tLE, j))
+                line.set_x2(array.get(tLE, j), bar_index)
+                line.set_x2(array.get(tLS, j), bar_index)
+                line.set_x2(array.get(tLT, j), bar_index)
+    int np = array.size(pLE)
+    if np > 0
+        for j = 0 to np - 1
+            if not na(array.get(pLE, j))
+                line.set_x2(array.get(pLE, j), bar_index + 1)
+                line.set_x2(array.get(pLS, j), bar_index + 1)
+                line.set_x2(array.get(pLT, j), bar_index + 1)
+
+// ---------- plots (daily EMAs, optional) ----------
+plot(showEMAs and (isDaily or isIntraday) ? dE8 : na, "Daily EMA 8", color = color.new(color.orange, 0), linewidth = 1)
+plot(showEMAs and (isDaily or isIntraday) ? dE21 : na, "Daily EMA 21", color = color.new(color.aqua, 0), linewidth = 1)
+plot(showEMAs and (isDaily or isIntraday) ? dE50 : na, "Daily EMA 50", color = color.new(color.purple, 0), linewidth = 1)
+
+// ---------- alerts ----------
+alertcondition(aPlusPut, "Grok A+ PUT (pullback reclaim)", "Grok A+ PUT: pullback-reclaim put signal on the completed daily bar of {{ticker}}")
+alertcondition(failedPut, "Grok failed-backtest PUT signal", "Grok PUT setup (FAILED backtest) on the completed daily bar of {{ticker}}")
+alertcondition(failedCall, "Grok failed-backtest CALL signal", "Grok CALL setup (FAILED backtest) on the completed daily bar of {{ticker}}")
+
+// ---------- stats table (real numbers from setups.json, generated Sat Dec 12, 2026 8:21 AM ET) ----------
+tpos = tablePosIn == "Top right" ? position.top_right : tablePosIn == "Top left" ? position.top_left : tablePosIn == "Bottom left" ? position.bottom_left : tablePosIn == "Middle right" ? position.middle_right : position.bottom_right
+var table st = table.new(tpos, 2, 9, bgcolor = color.new(#0b1220, 10), border_color = color.new(color.gray, 60), border_width = 1, frame_color = color.new(color.gray, 60), frame_width = 1)
+if showTable and barstate.islast
+    table.cell(st, 0, 0, "Grok A+ Options Setups", text_color = color.white, text_size = size.small, text_halign = text.align_left)
+    table.cell(st, 1, 0, "Pullback reclaim PUTS", text_color = color.white, text_size = size.small)
+    table.cell(st, 0, 1, "Out-of-sample, from Dec 11, 2025", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 1, "69 trades", text_color = color.white, text_size = size.tiny)
+    table.cell(st, 0, 2, "Win rate (underlying)", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 2, "49.3%", text_color = color.white, text_size = size.tiny)
+    table.cell(st, 0, 3, "Avg per trade (underlying)", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 3, "+1.25%", text_color = color.white, text_size = size.tiny)
+    table.cell(st, 0, 4, "Modeled option: win rate / avg per $1,000", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 4, "46.4% / +$95", text_color = color.white, text_size = size.tiny)
+    table.cell(st, 0, 5, "Exit plan", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 5, "target " + str.tostring(pbBearTgt) + " ATR / stop " + str.tostring(pbBearStp) + " ATR / " + str.tostring(holdBars) + " bars", text_color = color.white, text_size = size.tiny)
+    table.cell(st, 0, 6, "Other setup types", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 6, showFailed ? "shown: FAILED backtest" : "hidden (failed backtest)", text_color = color.gray, text_size = size.tiny)
+    table.cell(st, 0, 7, "Chart", text_color = color.silver, text_size = size.tiny, text_halign = text.align_left)
+    table.cell(st, 1, 7, isDaily or isIntraday ? "completed daily bars" : "use a daily or intraday chart", text_color = color.silver, text_size = size.tiny)
+    table.merge_cells(st, 0, 8, 1, 8)
+    table.cell(st, 0, 8, "Not financial advice", text_color = color.orange, text_size = size.tiny)
