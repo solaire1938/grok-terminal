@@ -49,7 +49,7 @@ def render_stocks(d, k):
     if not k:
         o.append('<div class="os-none">Stock setups could not be computed in this build.</div></div>'); return "\n".join(o)
     res = k["results"]; passed = [r for r in res if r["validated"]]; failed = [r for r in res if not r["validated"]]
-    o.append(f'<p class="os-sub">Same tickers, signals, data and in-sample / out-of-sample split as the options above, but traded as <b>long shares</b> '
+    o.append(f'<p class="os-sub">Same backtest universe ({d["tickers"]} liquid tickers; live scan {d.get("tickers_live", d["tickers"])}), signals, data and in-sample / out-of-sample split as the options above, but traded as <b>long shares</b> '
              f'(Robinhood can\'t short). Costs: $0 commission, {k["slip"]*100:.2f}% slippage on entry and on exit. Entry at the next open. '
              f'Sizing: shares = floor(${k["risk"]:,.0f} ÷ (entry − stop)), capped by ${k["bp"]:,.2f} buying power, so a stop-out loses about ${k["risk"]:,.0f} at most '
              '(a gap through the stop can lose more). A type passes only if in-sample <b>and</b> out-of-sample expectancy after costs are positive '
@@ -103,40 +103,65 @@ def render(d):
     o.append('<section class="os-wrap" id="aplus-options">')
     o.append('<h2>⭐ A+ Options Setups</h2>')
     o.append(f'<p class="os-sub">Signals from the close of <b>{d["asof"]}</b> for entry on <b>{d["next_session"]}</b>. '
-             f'Sized to about ${d["budget"]:,.0f} per trade. Built {H.escape(d["generated_et"])}. '
+             f'Each trade is sized so the stop loses at most $200 (the cap wins over the $1,000 profit goal). Built {H.escape(d["generated_et"])}. '
              'Only flagged when trend, VWAP/level, volume, momentum and the SPY trend all agree. <b>Not financial advice.</b></p>')
     live = d["live"]
-    if live:
-        o.append('<div class="os-scroll"><table class="os-tbl"><thead><tr><th>#</th><th>Grade</th><th>Ticker</th><th>Side</th><th>Setup</th>'
-                 '<th>Option idea (estimate)</th><th>Qty / cost</th><th>Entry · stop · target (premium)</th>'
-                 '<th>Underlying stop / target</th><th>Out-of-sample stats</th></tr></thead><tbody>')
-        for i, l in enumerate(live, 1):
+    def tradeable(l): 
+        op = l.get("option", {}); return l["validated"] and not op.get("error") and not op.get("watch_only")
+    A = [l for l in live if tradeable(l)]
+    W = [l for l in live if l["validated"] and not tradeable(l)]
+    B = [l for l in live if not l["validated"]]
+    def rows(ls, mode):
+        t = ['<div class="os-scroll"><table class="os-tbl"><thead><tr><th>#</th><th>Ticker</th><th>Side / setup</th>'
+             '<th>Contract (estimate)</th><th>Qty / cost</th><th>Profit at target</th><th>Loss at stop</th><th>Limit · stop · target (premium)</th>'
+             '<th>Underlying stop / target</th><th>Out-of-sample stats</th></tr></thead><tbody>']
+        for i, l in enumerate(ls, 1):
             op = l.get("option", {}); s = l["oos"]
-            g = '<span class="os-grade os-ap">A+</span>' if l["validated"] else '<span class="os-grade os-b" title="Setup type was not profitable out-of-sample or had too few trades">B — stats weak</span>'
+            names = H.escape(l["name"]) + ("".join(f' + {H.escape(x)}' for x in l.get("also", [])))
+            src = {"fixed": "your list", "static": "liquid list", "movers": "today's movers"}.get(l.get("src"), l.get("src", ""))
+            tk = (f'<td><b>{l["ticker"]}</b><br><span class="os-mut">${l["close"]:,.2f} · RVOL {l["rvol"]:.1f} · RSI {l["rsi"]:.0f}<br>from {src}</span></td>'
+                  f'<td>{side_badge(l["side"])}<br>{names}</td>')
             if op.get("error"):
-                oc = f'<td colspan="3" class="os-mut">{H.escape(op["error"])}</td>'; uc = "<td>—</td>"
+                rest = f'<td colspan="6" class="os-mut">{H.escape(op["error"])}: watch only, no tradable contract under the rules</td>'
             else:
-                q = "" if op["quoted"] else ' <span class="os-warn">last-trade price, no live quote</span>'
-                ob = ' <span class="os-warn">1 contract is over $1k</span>' if op["over_budget"] else ""
-                oc = (f'<td><b>{l["ticker"]} {op["strike"]:g}{op["type"]}</b> exp {op["expiry"]} ({op["dte"]}d)<br>'
-                      f'<span class="os-mut">Δ {op["delta"]:.2f} · IV {op["iv"]}% · bid/ask {op["bid"]:.2f}/{op["ask"]:.2f} · OI {op["oi"]:,}</span>{q}</td>'
-                      f'<td>{op["qty"]} × ${op["mid"]*100:,.0f}<br><b>≈ ${op["cost"]:,}</b>{ob}</td>'
-                      f'<td>limit ≈ ${op["mid"]:.2f}<br><span class="os-bear">stop ≈ ${op["stop_prem"]:.2f}</span> · <span class="os-bull">target ≈ ${op["tgt_prem"]:.2f}</span></td>')
-                uc = f'<td>{op["stop_u"]:,.2f} / {op["tgt_u"]:,.2f}<br><span class="os-mut">time stop {d["hold_days"]} trading days</span></td>'
-            st = (f'{s["n"]} trades · {s["win"]:.0f}% win · {pct(s["exp_pct"])}/trade<br><span class="os-mut">modeled option {money(s["opt_exp"])} per $1k</span>'
-                  + (' <span class="os-warn">⚠ small n</span>' if s["n"] < 30 else "")) if s.get("n") else '<span class="os-mut">no out-of-sample trades</span>'
-            o.append(f'<tr><td>{i}</td><td>{g}</td><td><b>{l["ticker"]}</b><br><span class="os-mut">${l["close"]:,.2f} · RVOL {l["rvol"]:.1f} · RSI {l["rsi"]:.0f}</span></td>'
-                     f'<td>{side_badge(l["side"])}</td><td>{H.escape(l["name"])}</td>{oc}{uc}<td>{st}</td></tr>')
-        o.append('</tbody></table></div>')
+                wo = ' <span class="os-warn">watch-only: 1 contract risks more than $200</span>' if op["watch_only"] else ""
+                rest = (f'<td><b>{l["ticker"]} {op["strike"]:g}{op["type"]}</b> exp {op["expiry"]} ({op["dte"]}d)<br>'
+                        f'<span class="os-mut">Δ {op["delta"]:.2f} · bid/ask {op["bid"]:.2f}/{op["ask"]:.2f} · OI {op["oi"]:,}</span>{wo}</td>'
+                        f'<td>{op["qty"]} × ${op["ask"]*100:,.0f}<br><b>≈ ${op["cost"]:,}</b></td>'
+                        f'<td class="os-bull">+${op["profit"]:,}</td><td class="os-bear">−${op["loss"]:,}</td>'
+                        f'<td>limit ≈ ${op["limit"]:.2f}<br><span class="os-bear">stop ≈ ${op["stop_prem"]:.2f}</span> · <span class="os-bull">target ≈ ${op["tgt_prem"]:.2f}</span></td>'
+                        f'<td>{op["stop_u"]:,.2f} / {op["tgt_u"]:,.2f}<br><span class="os-mut">time stop {d["hold_days"]} trading days</span></td>')
+            st = (f'{s["n"]} trades · {s["win"]:.0f}% win · {pct(s["exp_pct"])}/trade<br><span class="os-mut">modeled option {money(s["opt_exp"])} per $1k</span>') if s.get("n") else '<span class="os-mut">—</span>'
+            t.append(f'<tr><td>{i}</td>{tk}{rest}<td>{st}</td></tr>')
+        t.append('</tbody></table></div>'); return "".join(t)
+    if A:
+        o.append('<p class="os-sub"><b>A+ options setups for Monday</b> (passed the backtest; max $200 loss at the stop, delta 0.30-0.50, 14+ days out, MCP buying power $2,145.60). '
+                 'Profit at target is what the $200 cap allows, usually well under $1,000.</p>' + rows(A, "a"))
     else:
-        o.append('<div class="os-none"><b>No A+ options setups today.</b> None of the tickers lined up on every condition at the last close. '
-                 'Sitting out is a valid trade: these rules only fire when everything agrees.</div>')
+        o.append('<div class="os-none"><b>No tradable A+ options setups today.</b> Nothing that passed the backtest fits the $200 stop-loss cap at the last close. '
+                 'Sitting out is a valid trade.</div>')
+    if W:
+        o.append(f'<details><summary>Watch-only A+ signals ({len(W)}): the setup fired but 1 contract risks more than $200 at the stop</summary>' + rows(W, "w") + '</details>')
+    if B:
+        o.append(f'<details><summary>Signals from setup types that failed the backtest ({len(B)}): not trades, shown for transparency</summary>' + rows(B, "b") + '</details>')
+    u = d.get("universe") or {}
+    if u:
+        lg = u.get("sources", {}); fl = u.get("filters", {})
+        o.append('<details><summary>Scan universe: where the tickers came from</summary><div class="os-ex"><ul>'
+                 + "".join(f'<li><b>{H.escape(k)}</b>: {H.escape(str(v))}</li>' for k, v in lg.items()) +
+                 f'<li><b>Filters</b>: US-listed, last close ≥ ${fl.get("min_price",10):,.0f}, 50-day avg volume ≥ {fl.get("min_avg_vol",0)/1e6:.1f}M shares and ≥ ${fl.get("min_dollar_vol",0)/1e6:.0f}M traded per day, '
+                 f'and a liquid option chain (open interest ≥ {fl.get("min_oi",0)} near the money, tight bid/ask on most near-the-money strikes). Your original 20 tickers are always scanned.</li>'
+                 f'<li><b>Size</b>: backtest universe {u.get("n_backtest")} tickers (your 20 + the liquid S&amp;P 500 / ETF list). Live scan {u.get("n_live")} tickers (adds {u.get("n_movers")} of today\'s movers that pass the same filters: {H.escape(", ".join(u.get("movers", [])))}).</li>'
+                 '<li><b>Survivorship bias</b>: the backtest runs on today\'s liquid S&amp;P 500 members and ETFs, not on names that were delisted or dropped out of the index, which flatters results somewhat. '
+                 'Today\'s movers are deliberately <b>not</b> in the backtest (picking yesterday\'s winners would bias it much more); they are only scanned for live signals with the stats of the setup type.</li>'
+                 + (f'<li><b>Your tickers that fail the filters (still scanned)</b>: {H.escape(", ".join(u["fixed_failing_filters"]))}</li>' if u.get("fixed_failing_filters") else "") +
+                 '</ul></div></details>')
     if d["watch"]:
         items = ", ".join(f'{w["ticker"]} {"calls" if w["side"]=="bull" else "puts"} (missing {"/".join(w["missing"])})' for w in d["watch"][:12])
         o.append(f'<p class="os-sub"><b>Close, but not A+ (4 of 5 pillars):</b> {H.escape(items)}. Watch only; not a signal.</p>')
 
     o.append('<details><summary>Backtested stats by setup type (tap to open)</summary>')
-    o.append(f'<p class="os-sub">Daily setups: {d["tickers"]} tickers, data from {d["daily_start"]} to {d["asof"]}. '
+    o.append(f'<p class="os-sub">Daily setups: backtest on {d["tickers"]} liquid tickers (live scan covers {d.get("tickers_live", d["tickers"])}), data from {d["daily_start"]} to {d["asof"]}. '
              f'<b>In-sample</b> = before {d["oos_start"]} (used to pick the exit). <b>Out-of-sample</b> = {d["oos_start"]} onward (never used for tuning). '
              'Intraday setups use the last ~60 trading days of 5-minute bars (first 60% in-sample, last 40% out-of-sample). '
              'Win rate and % are on the <b>underlying stock move</b>. "Modeled option" re-prices an at-the-money option with Black-Scholes at '
@@ -180,7 +205,7 @@ def render(d):
              '<li>No chart wins 95% of the time. A high win rate usually means tiny wins and big losses; <b>expectancy</b> (average result per trade) is the number that matters.</li>'
              '<li>Results are on the stock\'s move with a set target, stop and time stop. Option results are a <b>Black-Scholes estimate</b>, not real historical fills. Spreads, IV crush and fills will differ.</li>'
              '<li>Out-of-sample rows are the honest test. Anything with fewer than 30 trades (⚠) can be luck.</li>'
-             '<li>Option strikes, prices, stops and targets are estimates from the free Yahoo option chain at build time; check the live quote before entering. Intraday ORB + VWAP setups only show stats here; they trigger after 10:00 AM ET on the live chart.</li>'
+             '<li>Option strikes, prices, stops and targets are estimates from the free Yahoo option chain at build time (weekend quotes can be stale or wide; contract picks need a two-sided quote, spread ≤ max($0.10, 20% of mid), OI ≥ 100; entry is priced at the ask); check the live quote before entering. Intraday ORB + VWAP setups only show stats here; they trigger after 10:00 AM ET on the live chart.</li>'
              '<li>Past results don\'t predict future ones. <b>Not financial advice.</b></li></ul></div>')
     o.append(render_stocks(d, d.get("stocks")))
     o.append('</section>')

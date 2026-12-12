@@ -70,15 +70,26 @@ def split_download(data, tickers):
             pass
     return out
 
-def load_daily():
-    d = yf.download(TICKERS, period="5y", interval="1d", group_by="ticker", auto_adjust=True, progress=False, threads=True)
-    out = split_download(d, TICKERS)
+def load_daily(tickers=None):
+    tickers = list(dict.fromkeys(tickers or TICKERS))
+    out = {}
+    for k in range(0, len(tickers), 40):
+        chunk = tickers[k:k+40]
+        for attempt in range(3):
+            try:
+                d = yf.download(chunk, period="5y", interval="1d", group_by="ticker", auto_adjust=True, progress=False, threads=True)
+                got = split_download(d, chunk)
+                if got or attempt == 2: out.update(got); break
+            except Exception:
+                pass
+            import time; time.sleep(5*(attempt+1))
     n = now_et()
-    for t, df in out.items():
+    for t, df in list(out.items()):
         df.index = pd.to_datetime(df.index).tz_localize(None)
         # drop an unfinished session bar if run during market hours
         if df.index[-1].date() == n.date() and n.hour < 16:
             df = df.iloc[:-1]
+        if len(df) < 120: del out[t]; continue
         out[t] = df
     return out
 
@@ -251,7 +262,20 @@ def intraday_trades(t, df5, dfd):
     return out
 
 # ---------------- live option suggestion ----------------
+RISK_CAP = 200.0; OPT_BP = 2145.60; PROFIT_GOAL = 1000.0
+def implied_vol(price, S, K, T, call):
+    lo, hi = 0.03, 3.0
+    intrinsic = max(S-K, 0) if call else max(K-S, 0)
+    if price <= intrinsic + 0.005 or bs(S, K, T, hi, call) < price: return None
+    for _ in range(40):
+        m = (lo+hi)/2
+        if bs(S, K, T, m, call) < price: lo = m
+        else: hi = m
+    return (lo+hi)/2
 def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
+    """Contract search under the user's rules: delta 0.30-0.50, 14-45 DTE, max $200 loss at the stop, buying power cap.
+    Picks the contract that maximizes profit at target while 1+ contracts fit under the $200 stop loss; if even
+    1 contract loses more than $200 at the stop, returns the cheapest-risk one flagged watch_only."""
     call = side == "bull"
     try:
         tk = yf.Ticker(t); exps = list(tk.options)
@@ -260,49 +284,67 @@ def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
     cands = []
     for ex in exps:
         dte = (pd.Timestamp(ex).date() - next_session).days
-        if 5 <= dte <= 21: cands.append((abs(dte-12), dte, ex))
-    if not cands: return {"error": "no 5-21 DTE expiration listed"}
+        if 14 <= dte <= 45: cands.append((abs(dte-21), dte, ex))
+    if not cands: return {"error": "no 14-45 DTE expiration listed"}
     cands.sort()
+    sgn = 1 if call else -1
+    stop_u = spot - sgn*ks*atr_v; tgt_u = spot + sgn*kt*atr_v
+    rows = []
     for _, dte, ex in cands[:3]:
         try:
             ch = tk.option_chain(ex); tbl = ch.calls if call else ch.puts
         except Exception:
             continue
-        rows = []
         for _, r in tbl.iterrows():
-            bid, ask, last = float(r.bid or 0), float(r.ask or 0), float(r.lastPrice or 0)
-            mid = (bid+ask)/2 if bid > 0 and ask > 0 else last
-            if mid <= 0.05: continue
-            iv = float(r.impliedVolatility or 0)
-            if not (0.05 < iv < 4): continue
-            T = max(dte, 1)/365
-            de = bs_delta(spot, float(r.strike), T, iv, call)
-            if 0.40 <= abs(de) <= 0.60:
-                rows.append({"strike": float(r.strike), "bid": bid, "ask": ask, "mid": mid, "iv": iv, "delta": de,
-                             "oi": int(r.openInterest) if pd.notna(r.openInterest) else 0,
-                             "quoted": bid > 0 and ask > 0})
-        if not rows: continue
-        fit = [x for x in rows if x["mid"]*100 <= BUDGET*1.05]
-        pool = fit if fit else rows
-        best = sorted(pool, key=lambda x: (abs(abs(x["delta"])-0.5), -x["oi"]))[0] if fit else sorted(pool, key=lambda x: x["mid"])[0]
-        per = best["mid"]*100
-        qty = max(1, int((BUDGET*1.05)//per))
-        sgn = 1 if call else -1
-        T = max(dte, 1)/365
-        stop_u = spot - sgn*ks*atr_v; tgt_u = spot + sgn*kt*atr_v
-        p_stop = bs(stop_u, best["strike"], max(dte-2, 1)/365, best["iv"], call)
-        p_tgt = bs(tgt_u, best["strike"], max(dte-3, 1)/365, best["iv"], call)
-        return {"expiry": ex, "dte": dte, "strike": best["strike"], "type": "C" if call else "P",
-                "delta": round(abs(best["delta"]), 2), "bid": best["bid"], "ask": best["ask"], "mid": round(best["mid"], 2),
-                "iv": round(best["iv"]*100), "oi": best["oi"], "quoted": best["quoted"],
-                "qty": qty, "cost": round(qty*per), "over_budget": per > BUDGET*1.05,
-                "stop_prem": round(max(p_stop, 0.01), 2), "tgt_prem": round(p_tgt, 2),
-                "stop_u": round(stop_u, 2), "tgt_u": round(tgt_u, 2)}
-    return {"error": "no 0.40-0.60 delta strike with a usable quote"}
+            bid, ask = float(r.bid or 0), float(r.ask or 0)
+            if not (bid > 0 and ask > bid): continue            # need a real two-sided quote
+            mid = (bid+ask)/2; spr = ask-bid
+            if mid < 0.10 or spr > max(0.10, 0.20*mid): continue   # tight spreads only
+            oi = int(r.openInterest) if pd.notna(r.openInterest) else 0
+            if oi < 100: continue
+            K = float(r.strike); T0 = max(dte, 1)/365
+            iv = implied_vol(mid, spot, K, T0, call)               # IV re-solved from the quote's mid so the model matches the market
+            if iv is None: continue
+            de = bs_delta(spot, K, T0, iv, call)
+            if not (0.30 <= abs(de) <= 0.50): continue
+            p0 = bs(spot, K, T0, iv, call)
+            r_stop = bs(stop_u, K, max(dte-2, 1)/365, iv, call)/p0
+            r_tgt = bs(tgt_u, K, max(dte-3, 1)/365, iv, call)/p0
+            entry = ask                                            # conservative: pay the ask
+            p_stop = max(mid*r_stop - spr/2, 0.0)                  # sell near the bid
+            p_tgt = mid*r_tgt - spr/2
+            loss_pc = max(entry-p_stop, 0.01)*100; prof_pc = (p_tgt-entry)*100; cost_pc = entry*100
+            if prof_pc <= 0: continue
+            rows.append({"ex": ex, "dte": dte, "K": K, "bid": bid, "ask": ask, "mid": mid, "iv": iv, "de": de, "oi": oi, "quoted": True,
+                         "entry": entry, "p_stop": p_stop, "p_tgt": p_tgt, "loss_pc": loss_pc, "prof_pc": prof_pc, "cost_pc": cost_pc})
+    if not rows: return {"error": "no 0.30-0.50 delta contract with a usable quote"}
+    feas = [x for x in rows if x["loss_pc"] <= RISK_CAP and x["cost_pc"] <= OPT_BP]
+    if feas:
+        for x in feas:
+            x["qty"] = int(max(1, min(RISK_CAP//x["loss_pc"], OPT_BP//x["cost_pc"])))
+        best = sorted(feas, key=lambda x: (-(x["qty"]*x["prof_pc"]), -x["oi"]))[0]; watch = False
+    else:
+        best = sorted(rows, key=lambda x: x["loss_pc"])[0]; best["qty"] = 1; watch = True
+    q = best["qty"]
+    return {"expiry": best["ex"], "dte": best["dte"], "strike": best["K"], "type": "C" if call else "P",
+            "delta": round(abs(best["de"]), 2), "bid": best["bid"], "ask": best["ask"], "mid": round(best["mid"], 2),
+            "iv": round(best["iv"]*100), "oi": best["oi"], "quoted": best["quoted"],
+            "qty": q, "cost": round(q*best["cost_pc"]), "profit": round(q*best["prof_pc"]), "loss": round(q*best["loss_pc"]),
+            "loss_1": round(best["loss_pc"]), "watch_only": watch, "limit": round(best["entry"], 2),
+            "stop_prem": round(max(best["p_stop"], 0.01), 2), "tgt_prem": round(best["p_tgt"], 2),
+            "stop_u": round(stop_u, 2), "tgt_u": round(tgt_u, 2), "over_budget": False}
 
 # ---------------- main ----------------
 def main():
-    daily = load_daily()
+    import universe as UNI
+    uni = UNI.get()
+    daily = load_daily(uni["live"])
+    for t in TICKERS:
+        if t not in daily:
+            try: daily.update(load_daily([t]))
+            except Exception: pass
+    BT = set(uni["backtest"]) & set(daily)
+    print("universe:", uni["sources"], "backtest", len(BT), "live", len(daily))
     if "SPY" not in daily: raise SystemExit("SPY daily data missing")
     spy = daily["SPY"]
     asof = max(df.index[-1] for df in daily.values())
@@ -317,6 +359,7 @@ def main():
         f = daily_features(df, spy); feats[t] = f
         s, pu, pd_ = daily_conditions(f); sigs[t] = s; pills[t] = (pu, pd_)
         for (code, side), mask in s.items():
+            if t not in BT: continue
             for v in VARIANTS:
                 for tr in sim_daily(f, mask.fillna(False), side, *v):
                     tr["ticker"] = t
@@ -383,7 +426,7 @@ def main():
         for (code, side), mask in s.items():
             if bool(mask.fillna(False).iloc[-1]):
                 r = rmap[(code, side)]; c = r["chosen"]
-                live.append({"ticker": t, "code": code, "side": side, "name": r["name"], "validated": r["validated"],
+                live.append({"src": uni["src"].get(t, "?"), "ticker": t, "code": code, "side": side, "name": r["name"], "validated": r["validated"],
                              "close": round(float(last.c), 2), "atr": round(float(last.atr), 2), "rvol": round(float(last.rvol), 2),
                              "rsi": round(float(last.rsi), 1), "target_atr": c["target_atr"], "stop_atr": c["stop_atr"],
                              "is": c["is"], "oos": c["oos"]})
@@ -396,18 +439,26 @@ def main():
     for l in live:
         l["option"] = suggest_option(l["ticker"], l["side"], l["close"], l["atr"], l["target_atr"], l["stop_atr"], ns)
     live.sort(key=lambda l: (not l["validated"], -(l["oos"].get("opt_exp", -999)), -l["rvol"]))
+    seen = {}; ded = []
+    for l in live:
+        k = (l["ticker"], l["side"])
+        if k in seen:
+            if l["validated"] and seen[k]["validated"]: seen[k]["also"] = seen[k].get("also", []) + [l["name"]]
+            continue
+        seen[k] = l; ded.append(l)
+    live = ded
 
     # A+ STOCK (long shares) setups - same data, signals and split
     stocks = None
     try:
         import stocks as STK
-        stocks = STK.run(daily, feats, sigs, oos_start, asof, intra)
+        stocks = STK.run(daily, feats, sigs, oos_start, asof, intra, bt=BT)
     except Exception as e:
         print("stock setups skipped:", e, file=sys.stderr)
     out = {"generated_et": now_et().strftime("%a %b %-d, %Y %-I:%M %p ET"), "asof": asof.strftime("%a %b %-d, %Y"),
            "next_session": ns.strftime("%a %b %-d, %Y"), "oos_start": oos_start.strftime("%b %-d, %Y"),
            "daily_start": min(df.index[0] for df in daily.values()).strftime("%b %-d, %Y"),
-           "tickers": len(daily), "intraday_ok": intra_ok, "results": results, "live": live, "watch": watch,
+           "tickers": len(BT), "tickers_live": len(daily), "universe": uni, "intraday_ok": intra_ok, "results": results, "live": live, "watch": watch,
            "variants": VARIANTS, "hold_days": HOLD_DAYS, "budget": BUDGET, "stocks": stocks}
     with open(os.path.join(HERE, "setups.json"), "w") as fh: json.dump(out, fh, indent=1, default=str)
     from render import render

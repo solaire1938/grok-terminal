@@ -80,7 +80,7 @@ def st(tr):
             "pf": None if pf is None else float(pf),
             "targets": int(sum(t["how"] == "target" for t in tr)), "stops": int(sum(t["how"] == "stop" for t in tr))}
 
-def run(daily, feats, sigs, oos_start, asof, intra=None):
+def run(daily, feats, sigs, oos_start, asof, intra=None, bt=None):
     results = []
     for code, (name, rule) in LONG_SETUPS.items():
         grid = []
@@ -88,6 +88,7 @@ def run(daily, feats, sigs, oos_start, asof, intra=None):
             for hold in HOLDS:
                 tr = []
                 for t, s in sigs.items():
+                    if bt is not None and t not in bt: continue
                     tr += sim_long(feats[t], s[(code, "bull")].fillna(False), kt, ks, hold, t)
                 ins = [x for x in tr if pd.Timestamp(x["date"]) < oos_start]
                 oos = [x for x in tr if pd.Timestamp(x["date"]) >= oos_start]
@@ -134,7 +135,7 @@ def run(daily, feats, sigs, oos_start, asof, intra=None):
                 e = float(last.c); a = float(last.atr)
                 stop = e - c["stop_atr"]*a; tgt = e + c["target_atr"]*a
                 sh = size(e, e-stop)
-                live.append({"ticker": t, "code": code, "name": r["name"], "validated": r["validated"],
+                live.append({"src": "", "ticker": t, "code": code, "name": r["name"], "validated": r["validated"],
                              "entry": round(e, 2), "stop": round(stop, 2), "target": round(tgt, 2), "atr": round(a, 2),
                              "rvol": round(float(last.rvol), 2), "rsi": round(float(last.rsi), 1), "shares": sh,
                              "cost": round(sh*e, 2), "profit": round(sh*(tgt-e), 2), "loss": round(sh*(e-stop), 2),

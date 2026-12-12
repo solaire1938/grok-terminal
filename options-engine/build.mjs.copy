@@ -7,9 +7,9 @@ let setupsHtml = "";
 try {
   if (!fs.existsSync(OS_DIR + "/pyvenv/bin/python")) {
     execFileSync("python3", ["-m", "venv", OS_DIR + "/pyvenv"], { stdio: "inherit" });
-    execFileSync(OS_DIR + "/pyvenv/bin/pip", ["install", "-q", "yfinance", "pandas", "numpy"], { stdio: "inherit", timeout: 600000 });
+    execFileSync(OS_DIR + "/pyvenv/bin/pip", ["install", "-q", "yfinance", "pandas", "numpy", "requests", "lxml"], { stdio: "inherit", timeout: 600000 });
   }
-  execFileSync(OS_DIR + "/pyvenv/bin/python", [OS_DIR + "/setups.py"], { cwd: OS_DIR, stdio: "inherit", timeout: 600000 });
+  execFileSync(OS_DIR + "/pyvenv/bin/python", [OS_DIR + "/setups.py"], { cwd: OS_DIR, stdio: "inherit", timeout: 1500000 });
 } catch (e) { console.error("options setups refresh failed, using last good section:", e.message); }
 try {
   setupsHtml = '<div style="max-width:1600px;margin:0 auto;padding:20px 20px 0;box-sizing:border-box">' + fs.readFileSync(OS_DIR + "/section.html", "utf8") + "</div>";
