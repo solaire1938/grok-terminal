@@ -14,7 +14,7 @@ import numpy as np, pandas as pd, yfinance as yf
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TICKERS = ["SPY","QQQ","IWM","NVDA","TSLA","AAPL","AMD","AMZN","AVGO","GOOGL","MU","PLTR",
-           "COIN","HOOD","MSTR","CRWD","CRWV","IREN","NBIS","MRNA","NOW","ORCL","DELL","BE"]
+           "COIN","HOOD","MSTR","CRWD","CRWV","IREN","NBIS","MRNA","NOW","ORCL","DELL","BE","ORKA"]
 BUDGET = 1000.0
 HOLD_DAYS = 5          # daily time stop (trading days) - limits theta bleed
 OPT_DTE_MODEL = 14     # modeled option at entry for daily setups (calendar days)
