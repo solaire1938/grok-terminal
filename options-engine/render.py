@@ -57,7 +57,7 @@ def render_stocks(d, k):
     live = [l for l in k["live"] if l["validated"]]
     if not passed:
         o.append('<div class="os-none"><b>No stock setup passed the backtest.</b> Every long-share setup type lost money out-of-sample after costs, '
-                 'so none is offered as A+. No stock trades for Monday. Failed types are listed below (hidden by default) for honesty.</div>')
+                 'so none is offered as A+. No stock trades for ' + H.escape(d["next_session"]) + '. Failed types are listed below (hidden by default) for honesty.</div>')
     elif live:
         o.append('<div class="os-scroll"><table class="os-tbl"><thead><tr><th>Ticker</th><th>Setup</th><th>Entry (est.)</th><th>Stop</th><th>Target</th>'
                  '<th>Shares</th><th>Cost</th><th>Profit at target</th><th>Loss at stop</th><th>Out-of-sample</th></tr></thead><tbody>')
@@ -124,9 +124,16 @@ def render(d):
             if op.get("error"):
                 rest = f'<td colspan="6" class="os-mut">{H.escape(op["error"])}: watch only, no tradable contract under the rules</td>'
             else:
-                wo = ' <span class="os-warn">watch-only: 1 contract risks more than $200</span>' if op["watch_only"] else ""
+                wo = (f' <span class="os-warn">watch-only: {H.escape(op["watch_reason"])}</span>' if op.get("watch_reason") else
+                      ' <span class="os-warn">watch-only: 1 contract risks more than $200</span>') if op["watch_only"] else ""
+                qs = op.get("qsrc", "live")
+                if qs == "prior_close":
+                    wo += ' <span class="os-warn" title="Yahoo shows no live bid/ask before 9:30 AM ET, so this contract is priced from its last trade on the signal day plus an assumed 4% half-spread.">⏱ priced from prior close, recheck after 9:30 AM ET</span>'
+                elif qs == "cached":
+                    wo += ' <span class="os-warn" title="Last two-sided quote saved after the signal day close.">⏱ priced from prior-session quote, recheck after 9:30 AM ET</span>'
+                ba = "est. bid/ask" if qs != "live" else "bid/ask"
                 rest = (f'<td><b>{l["ticker"]} {op["strike"]:g}{op["type"]}</b> exp {op["expiry"]} ({op["dte"]}d)<br>'
-                        f'<span class="os-mut">Δ {op["delta"]:.2f} · bid/ask {op["bid"]:.2f}/{op["ask"]:.2f} · OI {op["oi"]:,}</span>{wo}</td>'
+                        f'<span class="os-mut">Δ {op["delta"]:.2f} · {ba} {op["bid"]:.2f}/{op["ask"]:.2f} · OI {op["oi"]:,}</span>{wo}</td>'
                         f'<td>{op["qty"]} × ${op["ask"]*100:,.0f}<br><b>≈ ${op["cost"]:,}</b></td>'
                         f'<td class="os-bull">+${op["profit"]:,}</td><td class="os-bear">−${op["loss"]:,}</td>'
                         f'<td>limit ≈ ${op["limit"]:.2f}<br><span class="os-bear">stop ≈ ${op["stop_prem"]:.2f}</span> · <span class="os-bull">target ≈ ${op["tgt_prem"]:.2f}</span></td>'
@@ -135,8 +142,14 @@ def render(d):
             t.append(f'<tr><td>{i}</td>{tk}{rest}<td>{st}</td></tr>')
         t.append('</tbody></table></div>'); return "".join(t)
     if A:
-        o.append('<p class="os-sub"><b>A+ options setups for Monday</b> (passed the backtest; max $200 loss at the stop, delta 0.30-0.50, 14+ days out, MCP buying power $2,145.60). '
+        o.append('<p class="os-sub"><b>A+ options setups for ' + H.escape(d['next_session']) + '</b> (passed the backtest; max $200 loss at the stop, delta 0.30-0.50, 14+ days out, MCP buying power $2,145.60; at most one energy put). '
                  'Profit at target is what the $200 cap allows, usually well under $1,000.</p>' + rows(A, "a"))
+        tot = sum(l["option"]["cost"] for l in A)
+        bp = d["stocks"]["bp"] if d.get("stocks") else 2145.60
+        if any(l["option"].get("qsrc", "live") != "live" for l in A):
+            o.append('<p class="os-sub"><span class="os-warn">⏱ Prior-close pricing:</span> before 9:30 AM ET Yahoo has no live bid/ask, so rows flagged ⏱ use the contract\'s last trade from the signal day with an assumed 4% half-spread (entry at the ask). '
+                     'Cost, profit and loss are estimates: <b>recheck the live quote after 9:30 AM ET</b> and resize so the stop still loses $200 or less.</p>')
+        o.append(f'<p class="os-sub">Taking every row above would cost about ${tot:,.0f} against ${bp:,.2f} buying power, and these puts are correlated (a market bounce hits them together), so pick a few rather than all.</p>')
     else:
         o.append('<div class="os-none"><b>No tradable A+ options setups today.</b> Nothing that passed the backtest fits the $200 stop-loss cap at the last close. '
                  'Sitting out is a valid trade.</div>')
@@ -205,7 +218,7 @@ def render(d):
              '<li>No chart wins 95% of the time. A high win rate usually means tiny wins and big losses; <b>expectancy</b> (average result per trade) is the number that matters.</li>'
              '<li>Results are on the stock\'s move with a set target, stop and time stop. Option results are a <b>Black-Scholes estimate</b>, not real historical fills. Spreads, IV crush and fills will differ.</li>'
              '<li>Out-of-sample rows are the honest test. Anything with fewer than 30 trades (⚠) can be luck.</li>'
-             '<li>Option strikes, prices, stops and targets are estimates from the free Yahoo option chain at build time (weekend quotes can be stale or wide; contract picks need a two-sided quote, spread ≤ max($0.10, 20% of mid), OI ≥ 100; entry is priced at the ask); check the live quote before entering. Intraday ORB + VWAP setups only show stats here; they trigger after 10:00 AM ET on the live chart.</li>'
+             '<li>Option strikes, prices, stops and targets are estimates from the free Yahoo option chain at build time (weekend quotes can be stale or wide; contract picks need a two-sided quote, spread ≤ max($0.10, 20% of mid), OI ≥ 100; entry is priced at the ask); check the live quote before entering. Before 9:30 AM ET Yahoo shows no bid/ask, so rows flagged ⏱ are priced from the contract\'s last trade on the signal day plus an assumed 4% half-spread. Intraday ORB + VWAP setups only show stats here; they trigger after 10:00 AM ET on the live chart.</li>'
              '<li>Past results don\'t predict future ones. <b>Not financial advice.</b></li></ul></div>')
     o.append(render_stocks(d, d.get("stocks")))
     o.append('</section>')

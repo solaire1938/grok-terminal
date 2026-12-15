@@ -272,6 +272,50 @@ def implied_vol(price, S, K, T, call):
         if bs(S, K, T, m, call) < price: lo = m
         else: hi = m
     return (lo+hi)/2
+# ---------------- quote fallback (pre-market bid/ask are 0 on Yahoo) ----------------
+QUOTE_CACHE = os.path.join(HERE, "quote_cache.json")
+SIGNAL_DAY = None          # date of the last completed session (set in main)
+ENERGY = {"XLE","XOP","OIH","USO","UCO","XOM","CVX","COP","OXY","DVN","EOG","FANG","APA","HAL","SLB","BKR","MPC","PSX","VLO","HES","MRO","CTRA","EQT","OKE","KMI","WMB","PBR","TRGP","LNG","MUR","OVV","RRC","AR","SM","CHRD","MTDR","PR","NOV","FTI","TPL","EC","SU","CNQ","CVE","IMO","TTE","SHEL","BP","EQNR"}
+_qcache = None
+def _qc():
+    global _qcache
+    if _qcache is None:
+        try: _qcache = json.load(open(QUOTE_CACHE))
+        except Exception: _qcache = {}
+    return _qcache
+def save_quote_cache():
+    """Keep only quotes from the last 7 days. Called at the end of main()."""
+    c = _qc(); cut = pd.Timestamp.now(tz="UTC").timestamp() - 7*86400
+    c = {k: v for k, v in c.items() if v.get("ts", 0) >= cut}
+    try: json.dump(c, open(QUOTE_CACHE, "w"))
+    except Exception as e: print("quote cache not saved:", e, file=sys.stderr)
+def _f(x):
+    try:
+        x = float(x); return x if x == x else 0.0
+    except Exception: return 0.0
+def fallback_quote(t, ex, K, typ, r):
+    """Used only when Yahoo shows no two-sided live quote (before 9:30 AM ET the bid/ask are 0).
+    1) a two-sided quote cached after the signal day's 3 PM ET close; 2) the last trade price if it traded on the signal day
+    (priced from the prior close). Returns (bid, ask, source) or None. Never invents a price: no recent trade, no quote."""
+    key = f"{t}|{ex}|{K:g}|{typ}"
+    cq = _qc().get(key)
+    if cq and SIGNAL_DAY is not None:
+        t_cq = pd.Timestamp(cq["ts"], unit="s", tz="UTC").tz_convert(ET)
+        if t_cq >= pd.Timestamp(SIGNAL_DAY).tz_localize(ET) + pd.Timedelta(hours=15) and cq["ask"] > cq["bid"] > 0:
+            return cq["bid"], cq["ask"], "cached"
+    lp = _f(r.get("lastPrice")); ltd = r.get("lastTradeDate"); vol = _f(r.get("volume"))
+    if lp <= 0 or vol <= 0 or ltd is None or pd.isna(ltd) or SIGNAL_DAY is None: return None
+    try:
+        ltd = pd.Timestamp(ltd); ltd = ltd.tz_localize("UTC") if ltd.tzinfo is None else ltd
+        if ltd.tz_convert(ET).date() < SIGNAL_DAY: return None      # no trade on the signal day: too stale
+    except Exception:
+        return None
+    b, a = _f(r.get("bid")), _f(r.get("ask"))
+    if a > 0 and not (b - 0.05 <= lp <= a + 0.05): return None       # last trade disagrees with the (partial) quote: skip
+    if lp < 0.50: return None                                         # penny options: a guessed spread is too unreliable
+    hs = max(0.05, 0.04*lp)                                           # assumed half-spread, 4% of price (min $0.05, conservative)
+    return round(max(lp-hs, 0.01), 2), round(lp+hs, 2), "prior_close"
+
 def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
     """Contract search under the user's rules: delta 0.30-0.50, 14-45 DTE, max $200 loss at the stop, buying power cap.
     Picks the contract that maximizes profit at target while 1+ contracts fit under the $200 stop loss; if even
@@ -296,12 +340,17 @@ def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
         except Exception:
             continue
         for _, r in tbl.iterrows():
-            bid, ask = float(r.bid or 0), float(r.ask or 0)
-            if not (bid > 0 and ask > bid): continue            # need a real two-sided quote
+            bid, ask = _f(r.bid), _f(r.ask); qsrc = "live"
+            if not (bid > 0 and ask > bid):                     # no live two-sided quote (pre-market): last good price
+                fq = fallback_quote(t, ex, float(r.strike), "C" if call else "P", r)
+                if fq is None: continue
+                bid, ask, qsrc = fq
             mid = (bid+ask)/2; spr = ask-bid
             if mid < 0.10 or spr > max(0.10, 0.20*mid): continue   # tight spreads only
             oi = int(r.openInterest) if pd.notna(r.openInterest) else 0
             if oi < 100: continue
+            if qsrc == "live" and abs(float(r.strike)/spot-1) <= 0.12:
+                _qc()[f"{t}|{ex}|{float(r.strike):g}|{'C' if call else 'P'}"] = {"bid": bid, "ask": ask, "ts": pd.Timestamp.now(tz="UTC").timestamp()}
             K = float(r.strike); T0 = max(dte, 1)/365
             iv = implied_vol(mid, spot, K, T0, call)               # IV re-solved from the quote's mid so the model matches the market
             if iv is None: continue
@@ -315,9 +364,9 @@ def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
             p_tgt = mid*r_tgt - spr/2
             loss_pc = max(entry-p_stop, 0.01)*100; prof_pc = (p_tgt-entry)*100; cost_pc = entry*100
             if prof_pc <= 0: continue
-            rows.append({"ex": ex, "dte": dte, "K": K, "bid": bid, "ask": ask, "mid": mid, "iv": iv, "de": de, "oi": oi, "quoted": True,
+            rows.append({"ex": ex, "dte": dte, "K": K, "bid": bid, "ask": ask, "mid": mid, "iv": iv, "de": de, "oi": oi, "quoted": qsrc == "live", "qsrc": qsrc,
                          "entry": entry, "p_stop": p_stop, "p_tgt": p_tgt, "loss_pc": loss_pc, "prof_pc": prof_pc, "cost_pc": cost_pc})
-    if not rows: return {"error": "no 0.30-0.50 delta contract with a usable quote"}
+    if not rows: return {"error": "no 0.30-0.50 delta contract with a usable quote (live, cached or prior-close)"}
     feas = [x for x in rows if x["loss_pc"] <= RISK_CAP and x["cost_pc"] <= OPT_BP]
     if feas:
         for x in feas:
@@ -328,7 +377,7 @@ def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
     q = best["qty"]
     return {"expiry": best["ex"], "dte": best["dte"], "strike": best["K"], "type": "C" if call else "P",
             "delta": round(abs(best["de"]), 2), "bid": best["bid"], "ask": best["ask"], "mid": round(best["mid"], 2),
-            "iv": round(best["iv"]*100), "oi": best["oi"], "quoted": best["quoted"],
+            "iv": round(best["iv"]*100), "oi": best["oi"], "quoted": best["quoted"], "qsrc": best["qsrc"],
             "qty": q, "cost": round(q*best["cost_pc"]), "profit": round(q*best["prof_pc"]), "loss": round(q*best["loss_pc"]),
             "loss_1": round(best["loss_pc"]), "watch_only": watch, "limit": round(best["entry"], 2),
             "stop_prem": round(max(best["p_stop"], 0.01), 2), "tgt_prem": round(best["p_tgt"], 2),
@@ -349,6 +398,7 @@ def main():
     spy = daily["SPY"]
     asof = max(df.index[-1] for df in daily.values())
     oos_start = asof - pd.Timedelta(days=OOS_DAYS)
+    global SIGNAL_DAY; SIGNAL_DAY = asof.date()
     # next session (skip weekends; holidays not modeled)
     ns = (asof + pd.Timedelta(days=1)).date()
     while ns.weekday() >= 5: ns += dt.timedelta(days=1)
@@ -447,6 +497,14 @@ def main():
             continue
         seen[k] = l; ded.append(l)
     live = ded
+    # at most one energy put: energy names move together, so only the best-paying one stays tradable
+    en = [l for l in live if l["side"] == "bear" and l["ticker"] in ENERGY and l["validated"]
+          and not l["option"].get("error") and not l["option"].get("watch_only")]
+    if len(en) > 1:
+        en.sort(key=lambda l: (-l["option"]["profit"], l["option"]["loss"]))
+        for l in en[1:]:
+            l["option"]["watch_only"] = True
+            l["option"]["watch_reason"] = f"second energy put (max one: energy names move together; {en[0]['ticker']} is the energy pick)"
 
     # A+ STOCK (long shares) setups - same data, signals and split
     stocks = None
@@ -464,6 +522,7 @@ def main():
     from render import render
     html = render(out)
     with open(os.path.join(HERE, "section.html"), "w") as fh: fh.write(html)
+    save_quote_cache()
     print(f"ok asof={out['asof']} live={len(live)} watch={len(watch)} results={len(results)}")
 
 if __name__ == "__main__":
