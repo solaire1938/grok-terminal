@@ -8,14 +8,14 @@ LONG SHARES ONLY (Robinhood can't short), with share-level costs:
 Exit variants = setups.VARIANTS x hold of 5 or 10 trading days, chosen on
 IN-SAMPLE expectancy only. Out-of-sample = last 12 months (same split as options).
 Pass rule: in-sample AND out-of-sample net expectancy > 0 and >= 30 OOS trades.
-Sizing: shares = floor(200 / (entry - stop)), capped by buying power.
+Sizing: shares = floor(150 / (entry - stop)), capped by buying power.
 """
 import numpy as np, pandas as pd
 import setups as S
 
 SLIP = 0.0005          # 0.05% per side
 COMM = 0.0             # Robinhood: no commission on shares
-RISK = 200.0           # max $ loss at the stop
+RISK = 150.0           # max $ loss at the stop
 BP = 2145.60           # MCP buying power (Dec 12, 2026)
 GOAL = 1000.0
 HOLDS = [5, 10]

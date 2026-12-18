@@ -72,7 +72,7 @@ def render_stocks(d, k):
         o.append('<div class="os-none"><b>No A+ stock setups today.</b> A setup type passed the backtest, but none fired at the last close.</div>')
     def table(rows):
         t = ['<div class="os-scroll"><table class="os-tbl"><thead><tr><th>Setup</th><th>Exit rule</th><th>Sample</th><th>Trades</th><th>Win %</th>'
-             '<th>Avg win / avg loss</th><th>Expectancy after costs</th><th>$ per trade at $200 risk</th><th>Profit factor</th><th>Grade</th></tr></thead><tbody>']
+             '<th>Avg win / avg loss</th><th>Expectancy after costs</th><th>$ per trade at $150 risk</th><th>Profit factor</th><th>Grade</th></tr></thead><tbody>']
         for r in rows:
             c = r["chosen"]
             ex = f'target {c["target_atr"]:.2g}×ATR, stop {c["stop_atr"]:.2g}×ATR, {r["hold"]}'
@@ -92,7 +92,7 @@ def render_stocks(d, k):
                  f'<p class="os-sub">Daily exit rule picked on in-sample expectancy from {len(k["holds"])*5} target/stop/hold combinations; out-of-sample never used for tuning.{note}</p>'
                  + table(failed) + '</details>')
     gl = k["goal"]
-    o.append(f'<p class="os-sub"><b>$1,000 goal vs the $200 cap:</b> with a 1 ATR stop and a 2 ATR target, $200 of risk makes about $400 at target; '
+    o.append(f'<p class="os-sub"><b>$1,000 goal vs the $150 cap:</b> with a 1 ATR stop and a 2 ATR target, $150 of risk makes about $300 at target; '
              f'reaching ${gl:,.0f} needs a target 5× the stop distance, which these setups don\'t hit often enough to be profitable. The cap wins.</p>')
     o.append('</div>')
     return "\n".join(o)
@@ -103,7 +103,7 @@ def render(d):
     o.append('<section class="os-wrap" id="aplus-options">')
     o.append('<h2>⭐ A+ Options Setups</h2>')
     o.append(f'<p class="os-sub">Signals from the close of <b>{d["asof"]}</b> for entry on <b>{d["next_session"]}</b>. '
-             f'Each trade is sized so the stop loses at most $200 (the cap wins over the $1,000 profit goal). Built {H.escape(d["generated_et"])}. '
+             f'Each trade is sized so the stop loses at most $150 (the cap wins over the $1,000 profit goal). Built {H.escape(d["generated_et"])}. '
              'Only flagged when trend, VWAP/level, volume, momentum and the SPY trend all agree. <b>Not financial advice.</b></p>')
     live = d["live"]
     def tradeable(l): 
@@ -125,7 +125,7 @@ def render(d):
                 rest = f'<td colspan="6" class="os-mut">{H.escape(op["error"])}: watch only, no tradable contract under the rules</td>'
             else:
                 wo = (f' <span class="os-warn">watch-only: {H.escape(op["watch_reason"])}</span>' if op.get("watch_reason") else
-                      ' <span class="os-warn">watch-only: 1 contract risks more than $200</span>') if op["watch_only"] else ""
+                      ' <span class="os-warn">watch-only: 1 contract risks more than $150</span>') if op["watch_only"] else ""
                 qs = op.get("qsrc", "live")
                 if qs == "prior_close":
                     wo += ' <span class="os-warn" title="Yahoo shows no live bid/ask before 9:30 AM ET, so this contract is priced from its last trade on the signal day plus an assumed 4% half-spread.">⏱ priced from prior close, recheck after 9:30 AM ET</span>'
@@ -142,19 +142,19 @@ def render(d):
             t.append(f'<tr><td>{i}</td>{tk}{rest}<td>{st}</td></tr>')
         t.append('</tbody></table></div>'); return "".join(t)
     if A:
-        o.append('<p class="os-sub"><b>A+ options setups for ' + H.escape(d['next_session']) + '</b> (passed the backtest; max $200 loss at the stop, delta 0.30-0.50, 14+ days out, MCP buying power $2,145.60; at most one energy put). '
-                 'Profit at target is what the $200 cap allows, usually well under $1,000.</p>' + rows(A, "a"))
+        o.append('<p class="os-sub"><b>A+ options setups for ' + H.escape(d['next_session']) + '</b> (passed the backtest; max $150 loss at the stop, delta 0.30-0.50, 14+ days out, MCP buying power $2,145.60; at most one energy put). '
+                 'Profit at target is what the $150 cap allows, usually well under $1,000.</p>' + rows(A, "a"))
         tot = sum(l["option"]["cost"] for l in A)
         bp = d["stocks"]["bp"] if d.get("stocks") else 2145.60
         if any(l["option"].get("qsrc", "live") != "live" for l in A):
             o.append('<p class="os-sub"><span class="os-warn">⏱ Prior-close pricing:</span> before 9:30 AM ET Yahoo has no live bid/ask, so rows flagged ⏱ use the contract\'s last trade from the signal day with an assumed 4% half-spread (entry at the ask). '
-                     'Cost, profit and loss are estimates: <b>recheck the live quote after 9:30 AM ET</b> and resize so the stop still loses $200 or less.</p>')
+                     'Cost, profit and loss are estimates: <b>recheck the live quote after 9:30 AM ET</b> and resize so the stop still loses $150 or less.</p>')
         o.append(f'<p class="os-sub">Taking every row above would cost about ${tot:,.0f} against ${bp:,.2f} buying power, and these puts are correlated (a market bounce hits them together), so pick a few rather than all.</p>')
     else:
-        o.append('<div class="os-none"><b>No tradable A+ options setups today.</b> Nothing that passed the backtest fits the $200 stop-loss cap at the last close. '
+        o.append('<div class="os-none"><b>No tradable A+ options setups today.</b> Nothing that passed the backtest fits the $150 stop-loss cap at the last close. '
                  'Sitting out is a valid trade.</div>')
     if W:
-        o.append(f'<details><summary>Watch-only A+ signals ({len(W)}): the setup fired but 1 contract risks more than $200 at the stop</summary>' + rows(W, "w") + '</details>')
+        o.append(f'<details><summary>Watch-only A+ signals ({len(W)}): the setup fired but 1 contract risks more than $150 at the stop</summary>' + rows(W, "w") + '</details>')
     if B:
         o.append(f'<details><summary>Signals from setup types that failed the backtest ({len(B)}): not trades, shown for transparency</summary>' + rows(B, "b") + '</details>')
     u = d.get("universe") or {}

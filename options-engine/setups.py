@@ -262,7 +262,7 @@ def intraday_trades(t, df5, dfd):
     return out
 
 # ---------------- live option suggestion ----------------
-RISK_CAP = 200.0; OPT_BP = 2145.60; PROFIT_GOAL = 1000.0
+RISK_CAP = 150.0; OPT_BP = 2145.60; PROFIT_GOAL = 1000.0
 def implied_vol(price, S, K, T, call):
     lo, hi = 0.03, 3.0
     intrinsic = max(S-K, 0) if call else max(K-S, 0)
@@ -317,9 +317,9 @@ def fallback_quote(t, ex, K, typ, r):
     return round(max(lp-hs, 0.01), 2), round(lp+hs, 2), "prior_close"
 
 def suggest_option(t, side, spot, atr_v, kt, ks, next_session):
-    """Contract search under the user's rules: delta 0.30-0.50, 14-45 DTE, max $200 loss at the stop, buying power cap.
-    Picks the contract that maximizes profit at target while 1+ contracts fit under the $200 stop loss; if even
-    1 contract loses more than $200 at the stop, returns the cheapest-risk one flagged watch_only."""
+    """Contract search under the user's rules: delta 0.30-0.50, 14-45 DTE, max $150 loss at the stop, buying power cap.
+    Picks the contract that maximizes profit at target while 1+ contracts fit under the $150 stop loss; if even
+    1 contract loses more than $150 at the stop, returns the cheapest-risk one flagged watch_only."""
     call = side == "bull"
     try:
         tk = yf.Ticker(t); exps = list(tk.options)
