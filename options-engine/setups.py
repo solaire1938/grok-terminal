@@ -59,6 +59,123 @@ def opt_model_ret(S0, S1, call, T0_days, dt_days, iv):
     return p1/p0 - 1
 
 # ---------------- data ----------------
+# ---- repair: Yahoo sometimes leaves a completed session's daily Close null (Dec 22, 2026: Close null,
+# and with auto_adjust=True yfinance nulls that row's Open/High/Low too), so dropna() drops the session.
+# Fill such a completed session from real Yahoo data only: Close = that day's last regular-session
+# intraday bar (the 16:00 ET closing-auction bar when present, else the last bar before 16:00);
+# missing Open/High/Low = Yahoo's own daily values (raw chart), else that day's regular-session intraday bars.
+# Never fills today's bar before 16:00 ET, never invents a value; if no real data, the row stays dropped.
+_FILL_LOG = []
+def _ychart(t, interval, rng):
+    import requests
+    for host in ("query1", "query2"):
+        try:
+            u = f"https://{host}.finance.yahoo.com/v8/finance/chart/{t}?range={rng}&interval={interval}&includePrePost=false"
+            j = requests.get(u, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).json()["chart"]["result"][0]
+            q = j["indicators"]["quote"][0]
+            idx = pd.to_datetime(j["timestamp"], unit="s", utc=True).tz_convert(ET)
+            return pd.DataFrame({k.capitalize(): q[k] for k in ("open", "high", "low", "close", "volume")}, index=idx)
+        except Exception:
+            continue
+    return None
+
+def _session_done(day, n):
+    return day < n.date() or (day == n.date() and n.hour >= 16)
+
+def _intraday_session(t, day):
+    """Returns (close, open, high, low) from real intraday bars of day, or None."""
+    for iv, rng in (("1m", "7d"), ("5m", "1mo")):
+        m = _ychart(t, iv, rng)
+        if m is None or not len(m): continue
+        g = m[m.index.date == day]
+        if not len(g): continue
+        reg = g.between_time("09:30", "15:59").dropna(subset=["Close"])
+        late = g[[x >= dt.time(16, 0) for x in g.index.time]].dropna(subset=["Close"])
+        if len(late): close = float(late.Close.iloc[-1])
+        elif len(reg): close = float(reg.Close.iloc[-1])
+        else: continue
+        o = h = l = None
+        if len(reg) and reg.Open.notna().any():
+            o = float(reg.Open.dropna().iloc[0]); h = float(reg.High.max()); l = float(reg.Low.min())
+            if len(late):
+                h = max(h, float(late.High.max())); l = min(l, float(late.Low.min()))
+        return close, o, h, l
+    return None
+
+def _raw_daily_row(raw, day):
+    if raw is None: return None
+    rr = raw[raw.index.date == day]
+    return rr.iloc[0] if len(rr) else None
+
+def fill_missing_daily_closes(data, tickers):
+    n = now_et()
+    multi = isinstance(data.columns, pd.MultiIndex)
+    data = data.copy()
+    added = False
+    for t in tickers:
+        try:
+            sub = data[t] if multi else data
+            days = [x.date() for x in pd.to_datetime(sub.index)]
+            todo = [i for i in range(max(0, len(sub) - 5), len(sub))
+                    if pd.isna(sub["Close"].iloc[i]) and _session_done(days[i], n)
+                    and (pd.notna(sub["Volume"].iloc[i]) or sub[["Open", "High", "Low"]].iloc[i].notna().any())]
+            missing_days = []
+            done = [d for d in days if _session_done(d, n)]
+            if done:
+                dd = done[-1] + dt.timedelta(days=1)
+                probe = []
+                while dd < n.date() or (dd == n.date() and n.hour >= 16):
+                    if dd.weekday() < 5 and dd not in days: probe.append(dd)
+                    dd += dt.timedelta(days=1)
+                missing_days = probe[-3:]
+            if not todo and not missing_days: continue
+            raw = None; raw_loaded = False
+            def raw_row(day):
+                nonlocal raw, raw_loaded
+                if not raw_loaded: raw = _ychart(t, "1d", "1mo"); raw_loaded = True
+                return _raw_daily_row(raw, day)
+            def put(lab, col, val):
+                if multi: data.loc[lab, (t, col)] = val
+                else: data.loc[lab, col] = val
+            for i in todo:
+                day = days[i]
+                got = _intraday_session(t, day)
+                if not got: continue
+                close, io_, ih, il = got
+                vals = {c: sub[c].iloc[i] for c in ("Open", "High", "Low")}
+                if any(pd.isna(v) for v in vals.values()):
+                    rr = raw_row(day)
+                    if rr is not None:
+                        for c in ("Open", "High", "Low"):
+                            if pd.isna(vals[c]) and pd.notna(rr[c]): vals[c] = float(rr[c])
+                    for c, v in (("Open", io_), ("High", ih), ("Low", il)):
+                        if pd.isna(vals[c]) and v is not None: vals[c] = v
+                if any(pd.isna(v) for v in vals.values()): continue
+                lab = sub.index[i]
+                for c in ("Open", "High", "Low"): put(lab, c, float(vals[c]))
+                put(lab, "Close", close)
+                _FILL_LOG.append((t, str(day), round(close, 4)))
+            for day in missing_days:
+                got = _intraday_session(t, day)
+                if not got: continue
+                close, io_, ih, il = got
+                rr = raw_row(day)
+                o, h, l, vol = (rr[c] if rr is not None else None for c in ("Open", "High", "Low", "Volume"))
+                if o is None or pd.isna(o): o = io_
+                if h is None or pd.isna(h): h = ih
+                if l is None or pd.isna(l): l = il
+                if any(v is None or pd.isna(v) for v in (o, h, l)): continue
+                lab = pd.Timestamp(day)
+                if getattr(data.index, "tz", None) is not None: lab = lab.tz_localize(data.index.tz)
+                for c, v in {"Open": o, "High": h, "Low": l, "Close": close, "Volume": 0.0 if vol is None or pd.isna(vol) else vol}.items():
+                    put(lab, c, float(v))
+                added = True
+                _FILL_LOG.append((t, str(day), round(close, 4), "added"))
+        except Exception as e:
+            print(f"daily close fill skipped for {t}: {e}", file=sys.stderr)
+    if added: data = data.sort_index()
+    return data
+
 def split_download(data, tickers):
     out = {}
     for t in tickers:
@@ -78,6 +195,7 @@ def load_daily(tickers=None):
         for attempt in range(3):
             try:
                 d = yf.download(chunk, period="5y", interval="1d", group_by="ticker", auto_adjust=True, progress=False, threads=True)
+                d = fill_missing_daily_closes(d, chunk)
                 got = split_download(d, chunk)
                 if got or attempt == 2: out.update(got); break
             except Exception:
@@ -394,6 +512,7 @@ def main():
             except Exception: pass
     BT = set(uni["backtest"]) & set(daily)
     print("universe:", uni["sources"], "backtest", len(BT), "live", len(daily))
+    if _FILL_LOG: print("filled missing daily closes from intraday bars:", len(_FILL_LOG), sorted({x[1] for x in _FILL_LOG}))
     if "SPY" not in daily: raise SystemExit("SPY daily data missing")
     spy = daily["SPY"]
     asof = max(df.index[-1] for df in daily.values())
